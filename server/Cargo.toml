@@ -3,7 +3,7 @@ name = "arcux-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "arcux Phase 2/3: tonic gRPC server exposing the engine, with region routing."
+description = "tonic gRPC server exposing the engine, with region routing."
 
 [lib]
 name = "arcux_server"
@@ -22,7 +22,6 @@ arcux-raft-wal = { path = "../raft-wal" }
 tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
-prost.workspace = true
 
 [dev-dependencies]
 arcux-client = { path = "../client" }

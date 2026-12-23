@@ -1,16 +1,11 @@
-//! arcux-server — opens the Phase-1 engine and serves the gRPC API.
+//! arcux-server: opens the storage engine and serves the gRPC API.
 //!
 //! Usage:
 //!   arcux-server --pd <addr:port>[,<addr:port>...] [--data <dir>] [--listen <addr:port>]
-//!                [--node-id <n>] [--address <uri>]
+//!                [--node-id <n>] [--address <uri>] [--verbose]
 //!
-//! **PD is required.** It holds the catalog, allocates every table's id, carves the one region
-//! each table owns, and tells this node which regions to host, who the other voters are, and
-//! where to reach them. A node is therefore configured with its own identity and PD's address —
-//! never with a list of its peers, the way a TiKV store is given `--pd-endpoints` alone.
-//!
-//! Tables are created at runtime through the client (`create table <name> <cp|ap>`). A fresh
-//! cluster already has the built-in `default` table, so `put k v` works with no setup at all.
+//! PD is required. It holds the catalog and tells this node which regions to host and where its
+//! peers are, so a node is configured only with its own identity and PD's address.
 //!
 //! Defaults: --data ./arcux-data, --listen 127.0.0.1:50051, --node-id 1.
 
@@ -20,7 +15,7 @@ use arcux_engine::Options;
 
 const HELP: &str = "\
 arcux-server --pd <addr:port> [--data <dir>] [--listen <addr:port>]
-             [--node-id <n>] [--address <uri>]
+             [--node-id <n>] [--address <uri>] [--verbose]
 
       --pd        <addr:port>  the Placement Driver to join (required); a comma-separated list
                                for a replicated PD — the node follows its leader either way
@@ -29,6 +24,7 @@ arcux-server --pd <addr:port> [--data <dir>] [--listen <addr:port>]
   -n, --node-id   <n>          this node's id (default 1)
       --address   <uri>        endpoint other nodes and clients reach this node at
                                 (default: the bound --listen address)
+  -v, --verbose                log every read and write (slow: each request waits for the log)
 
 a single node:
   arcux-pd                                     # terminal 1
@@ -45,7 +41,7 @@ tables are declared from the client, not here:
   arcux> create table ledger cp
   arcux> create table events ap";
 
-/// Normalize a bare `addr:port` to a full `http://` URI (leaving an explicit scheme as-is).
+/// Add `http://` to a bare `addr:port`; an explicit scheme is kept.
 fn as_uri(s: &str) -> String {
     if s.contains("://") {
         s.to_string()
@@ -54,8 +50,7 @@ fn as_uri(s: &str) -> String {
     }
 }
 
-/// Print a failure as the sentence it is. Returning the error from `main` would print its
-/// `Debug` form — `Custom { kind: AddrInUse, error: "…" }` — around a message written to be read.
+/// Prints a failure as plain text. Returning the error from `main` would print its `Debug` form.
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     match run().await {
@@ -79,7 +74,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         match arg.as_str() {
             "--data" | "-d" => data_dir = Some(args.next().ok_or("--data requires a directory")?),
             "--listen" | "-l" => listen = Some(args.next().ok_or("--listen requires an addr:port")?),
-            // One address or a comma-separated list; the node follows PD's leader either way.
             "--pd" => pd = Some(args.next().ok_or("--pd requires a PD addr:port")?),
             "--node-id" | "-n" => {
                 node_id = args
@@ -89,6 +83,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     .map_err(|_| "--node-id must be a u64")?;
             }
             "--address" => address = Some(as_uri(&args.next().ok_or("--address requires a uri")?)),
+            "--verbose" | "-v" => arcux_server::log_requests(),
             "--help" | "-h" => {
                 println!("{HELP}");
                 return Ok(());
@@ -101,8 +96,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let addr: SocketAddr = listen.parse()?;
     let opts = Options::new(data_dir.unwrap_or_else(|| "./arcux-data".to_string()));
 
-    // No PD, no node: it would have no way to learn its regions, and no way to allocate a table
-    // id without risking two nodes giving one name two different ids.
+    // Without PD a node cannot learn its regions, and nodes could give one table different ids.
     let Some(pd_endpoint) = pd else {
         return Err("--pd is required: PD holds the catalog and assigns this node its regions. \
                     Start one with `arcux-pd`, then pass --pd <addr:port>"
