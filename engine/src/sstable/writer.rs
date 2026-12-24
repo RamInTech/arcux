@@ -1,19 +1,16 @@
-//! SSTable writer.
-//!
-//! On-disk layout:
+//! SSTable writer. File layout:
 //!
 //! ```text
-//! [data block 0][data block 1] ... [data block N][index block][footer]
+//! [data block 0] ... [data block N][index block][footer]
 //! ```
 //!
-//! * **data block** on disk = `entries ‖ crc32c(entries)` (4-byte trailer).
-//! * **index block** = one `[first_key (len-prefixed)][offset:u64][len:u32]` per
-//!   data block, then `crc32c` of all of that. `len` is the data block's on-disk
-//!   length *including* its CRC trailer.
-//! * **footer** (fixed 20 bytes) = `[index_offset:u64][index_len:u32][magic:u64]`.
+//! * data block: `entries ‖ crc32c(entries)`.
+//! * index block: `[first_key (len-prefixed)][offset:u64][len:u32]` per data block, then a `crc32c`
+//!   of it all. `len` includes the data block's CRC trailer.
+//! * footer (20 bytes): `[index_offset:u64][index_len:u32][magic:u64]`.
 //!
-//! Keys must be `add`-ed in ascending order (the engine feeds Default→Write→Lock,
-//! each CF already sorted, with a 1-byte CF prefix making the union globally sorted).
+//! Keys must be added in ascending order. The engine writes CFs in id order, and the 1-byte CF
+//! prefix on each key makes the whole file sorted.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -49,7 +46,7 @@ impl SstWriter {
         })
     }
 
-    /// Append an entry. Caller guarantees ascending `key` order across calls.
+    /// Append an entry. Keys must ascend across calls; this is not checked.
     pub fn add(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         if self.block.is_empty() {
             self.cur_first_key = Some(key.to_vec());
@@ -76,7 +73,7 @@ impl SstWriter {
         Ok(())
     }
 
-    /// Flush the final block, write the index + footer, and fsync the file.
+    /// Write the last block, the index and the footer, then fsync the file.
     pub fn finish(mut self) -> Result<()> {
         self.flush_block()?;
 

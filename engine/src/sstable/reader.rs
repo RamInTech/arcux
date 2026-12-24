@@ -1,8 +1,5 @@
-//! SSTable reader: footer → index → block binary-search → in-block scan.
-//!
-//! The footer and index are loaded eagerly at `open`; data blocks are read on
-//! demand via positioned reads (`pread`) and CRC-verified each time. (A block
-//! cache is deferred to Phase 1b — this keeps memory bounded without one.)
+//! SSTable reader. The footer and index are loaded at `open`. Data blocks are read on demand with
+//! `pread` and CRC-checked each time.
 
 use std::cmp::Ordering;
 use std::fs::File;
@@ -90,8 +87,7 @@ impl SstReader {
         Ok(buf)
     }
 
-    /// Index of the last block whose first key is ≤ `sk`, or `None` if `sk`
-    /// precedes the whole table.
+    /// The last block whose first key is `<= sk`, or `None` if `sk` precedes the whole table.
     fn candidate_block(&self, sk: &[u8]) -> Option<usize> {
         let pp = self.index.partition_point(|e| e.first_key.as_slice() <= sk);
         if pp == 0 {
@@ -101,8 +97,7 @@ impl SstReader {
         }
     }
 
-    /// Exact point lookup of a CF key. `Some(MemValue)` (Put or tombstone) is an
-    /// authoritative hit; `None` means absent from this table.
+    /// Exact lookup. A tombstone is an authoritative hit; `None` means absent from this table.
     pub fn get(&self, cf: Cf, key: &[u8]) -> Result<Option<MemValue>> {
         let mut sk = Vec::with_capacity(1 + key.len());
         sk.push(cf as u8);
@@ -126,9 +121,30 @@ impl SstReader {
         Ok(None)
     }
 
-    /// Forward seek within `cf`: the first `(cf_key, value)` with `cf_key ≥ from`,
-    /// or `None` if the seek runs past the end of this CF. Used by MVCC version
-    /// resolution (the descending-ts encoding makes this "newest at-or-after").
+    /// The entries of `cf` in `[start, end)`; an empty `end` is unbounded.
+    pub fn range(&self, cf: Cf, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, MemValue)>> {
+        let mut from = vec![cf as u8];
+        from.extend_from_slice(start);
+
+        let mut out = Vec::new();
+        for entry in &self.index[self.candidate_block(&from).unwrap_or(0)..] {
+            let block = self.read_block(entry)?;
+            for (key, value) in block::entries(&block) {
+                if key < from.as_slice() {
+                    continue;
+                }
+                let cf_key = &key[1..];
+                if key[0] != cf as u8 || (!end.is_empty() && cf_key >= end) {
+                    return Ok(out);
+                }
+                let value = MemValue::decode(value).ok_or_else(|| Error::corruption("sstable value"))?;
+                out.push((cf_key.to_vec(), value));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The first `(cf_key, value)` in `cf` with `cf_key >= from`, or `None` past the end of the CF.
     pub fn seek(&self, cf: Cf, from: &[u8]) -> Result<Option<(Vec<u8>, MemValue)>> {
         let cf_byte = cf as u8;
         let mut sk = Vec::with_capacity(1 + from.len());

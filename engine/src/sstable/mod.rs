@@ -1,4 +1,4 @@
-//! Immutable sorted-string tables: the on-disk form a frozen memtable flushes to.
+//! Immutable sorted-string tables: the on-disk form of a flushed memtable.
 
 pub mod block;
 pub mod reader;

@@ -1,22 +1,15 @@
-//! arcux storage engine — Phase 1 (single-node correctness slice).
+//! arcux storage engine: a durable, multi-version, transactional key-value store.
 //!
-//! A durable, multi-version, transactional key-value engine:
-//!
-//! * an append-only **WAL** with group-commit fsync,
-//! * a per-CF **skiplist memtable** that flushes to immutable **SSTables**,
-//! * **MVCC** over Lock/Default/Write column families, and
-//! * a single-node **Percolator** for snapshot-isolated transactions,
-//!
-//! all recoverable across `kill -9` with zero acknowledged-write loss.
-//!
-//! Deferred to Phase 1b: leveled compaction, bloom filters, block cache, and the
-//! full version-edit manifest (see the project plan).
+//! An append-only WAL with group-commit fsync feeds per-CF skiplist memtables, which flush to
+//! immutable SSTables. MVCC and Percolator transactions sit on top. An acknowledged write survives
+//! `kill -9`.
 
 pub mod batch;
 pub mod clock;
 pub mod db;
 pub mod encoding;
 pub mod error;
+pub mod fsutil;
 pub mod keys;
 pub mod manifest;
 pub mod memtable;

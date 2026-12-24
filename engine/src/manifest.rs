@@ -1,26 +1,20 @@
-//! Minimal manifest: the durable record of which SSTables are live and how far
-//! the WAL has been flushed.
+//! The manifest: which SSTables are live and how far the WAL has been flushed.
 //!
-//! Phase-1 form: a single `MANIFEST` file rewritten atomically (write `MANIFEST.tmp`,
-//! fsync, `rename`) on every flush. Because `rename` is atomic, `MANIFEST` is always
-//! either the old or the new image — never torn. Recovery reads it to learn which
-//! SSTables to open and the `last_flushed_seq` watermark below which WAL records are
-//! already durable in SSTables and can be skipped.
-//!
-//! Deferred to Phase 1b: the LevelDB-style `CURRENT` pointer + append-only
-//! version-edit log + multi-level version-set + obsolete-file GC.
+//! Each flush rewrites the `MANIFEST` file atomically, so a crash leaves the old or the new
+//! image, never a torn one. Recovery opens the listed SSTables and skips WAL records at or below
+//! `last_flushed_seq`.
 
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::fsutil::{atomic_write, read_optional};
 
 const MANIFEST_FILE: &str = "MANIFEST";
-const MANIFEST_TMP: &str = "MANIFEST.tmp";
 const MANIFEST_MAGIC: u64 = 0x4d414e_49463031; // "MANIF01"
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Manifest {
-    /// Highest WAL seq whose data is fully captured in some live SSTable.
+    /// WAL records up to this seq are durable in SSTables, so recovery skips them.
     pub last_flushed_seq: u64,
     /// Live SSTable file numbers, oldest first.
     pub sstables: Vec<u64>,
@@ -31,31 +25,16 @@ impl Manifest {
         dir.join(MANIFEST_FILE)
     }
 
-    /// Load the manifest, or a default (empty) one if none exists yet.
+    /// Load the manifest, or an empty one if none exists yet.
     pub fn load(dir: &Path) -> Result<Manifest> {
-        match std::fs::read(Self::path(dir)) {
-            Ok(data) => Self::decode(&data),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Manifest::default()),
-            Err(e) => Err(Error::Io(e)),
+        match read_optional(&Self::path(dir))? {
+            Some(data) => Self::decode(&data),
+            None => Ok(Manifest::default()),
         }
     }
 
-    /// Atomically replace the on-disk manifest.
     pub fn store(&self, dir: &Path) -> Result<()> {
-        use std::io::Write;
-        let bytes = self.encode();
-        let tmp = dir.join(MANIFEST_TMP);
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, Self::path(dir))?;
-        // Best-effort: fsync the directory so the rename itself is durable.
-        if let Ok(dirf) = std::fs::File::open(dir) {
-            let _ = dirf.sync_all();
-        }
-        Ok(())
+        Ok(atomic_write(&Self::path(dir), &self.encode())?)
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -110,7 +89,6 @@ mod tests {
         m.store(dir.path()).unwrap();
         assert_eq!(Manifest::load(dir.path()).unwrap(), m);
 
-        // Overwrite atomically with a newer image.
         let m2 = Manifest { last_flushed_seq: 99, sstables: vec![1, 2, 7, 9] };
         m2.store(dir.path()).unwrap();
         assert_eq!(Manifest::load(dir.path()).unwrap(), m2);
@@ -123,7 +101,7 @@ mod tests {
         m.store(dir.path()).unwrap();
         let mut bytes = std::fs::read(Manifest::path(dir.path())).unwrap();
         let n = bytes.len();
-        bytes[n - 5] ^= 0xFF; // flip a byte in the body
+        bytes[n - 5] ^= 0xFF;
         std::fs::write(Manifest::path(dir.path()), &bytes).unwrap();
         assert!(Manifest::load(dir.path()).is_err());
     }

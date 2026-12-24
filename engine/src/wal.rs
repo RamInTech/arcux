@@ -1,24 +1,16 @@
-//! Write-ahead log: durable record format + replay.
-//!
-//! This module is pure I/O and framing — it knows nothing about memtables or
-//! threading. The group-commit *committer* that batches concurrent writers and
-//! issues one `fsync` per group lives in the engine core ([`crate::db`]); it
-//! drives a [`WalWriter`] and, on startup, a [`WalReader`] per segment.
-//!
-//! ## Record frame
+//! Write-ahead log: record format and replay. The group-commit committer is in [`crate::db`].
 //!
 //! ```text
 //! [len:u32][crc32c:u32][seq:u64][payload...]
 //!  \_______________/    \__________________/
-//!     header (8B)         body (len bytes), crc covers the body
+//!     header (8B)         body (len bytes), covered by the crc
 //! ```
 //!
-//! `payload` is an opaque batch body (see [`crate::batch::WriteBatch::encode`]).
-//! `len = 8 + payload.len()`. A record is *intact* iff its full body is present
-//! and the CRC matches; the first non-intact record marks the **torn tail** and
-//! ends replay. Because a write is acknowledged only after its group's `fsync`,
-//! a torn tail can only be an un-acknowledged in-flight write, so discarding it
-//! loses nothing acknowledged.
+//! The payload is opaque here; the engine stores a [`crate::batch::WriteBatch::encode`] body.
+//!
+//! Replay stops at the first record that is incomplete or fails its CRC: the torn tail. A write is
+//! acknowledged only after its group's fsync, so a torn tail holds only unacknowledged writes and
+//! is safe to discard.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -32,7 +24,6 @@ const HEADER_LEN: usize = 8;
 /// `seq(8)`.
 const SEQ_LEN: usize = 8;
 
-/// An append handle to a single WAL segment file.
 pub struct WalWriter {
     file: File,
     path: PathBuf,
@@ -40,7 +31,8 @@ pub struct WalWriter {
 }
 
 impl WalWriter {
-    /// Create (or truncate) a fresh segment at `path`.
+    /// Create a segment at `path`, truncating any existing file. The caller must fsync the directory,
+    /// or a power failure could lose the file along with its fsynced records.
     pub fn create(path: impl Into<PathBuf>) -> Result<WalWriter> {
         let path = path.into();
         let file = OpenOptions::new()
@@ -51,10 +43,8 @@ impl WalWriter {
         Ok(WalWriter { file, path, written: 0 })
     }
 
-    /// Open an existing segment (creating it if absent) for **append**, preserving its
-    /// contents — so a restarted writer continues after the last record rather than
-    /// truncating. `written` resumes from the current file size. Used by the Phase-4
-    /// `WalStorage` to reopen a Raft log on restart.
+    /// Open a segment for append, creating it if absent. The caller must first truncate any torn
+    /// tail, or replay will never reach the new records. Used to reopen a Raft log.
     pub fn open_append(path: impl Into<PathBuf>) -> Result<WalWriter> {
         let path = path.into();
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
@@ -62,13 +52,12 @@ impl WalWriter {
         Ok(WalWriter { file, path, written })
     }
 
-    /// Append one framed record carrying `seq` and `payload`.
     pub fn append(&mut self, seq: u64, payload: &[u8]) -> Result<()> {
         let body_len = SEQ_LEN + payload.len();
         let mut frame = Vec::with_capacity(HEADER_LEN + body_len);
         frame.extend_from_slice(&(body_len as u32).to_be_bytes());
         let crc_pos = frame.len();
-        frame.extend_from_slice(&[0u8; 4]); // crc placeholder
+        frame.extend_from_slice(&[0u8; 4]);
         let body_start = frame.len();
         frame.extend_from_slice(&seq.to_be_bytes());
         frame.extend_from_slice(payload);
@@ -79,8 +68,7 @@ impl WalWriter {
         Ok(())
     }
 
-    /// Flush to stable storage per the configured [`FsyncMode`]. This is the
-    /// durability point: callers must only acknowledge a write after this returns.
+    /// The durability point: acknowledge a write only after this returns `Ok`.
     pub fn sync(&self, mode: FsyncMode) -> Result<()> {
         match mode {
             FsyncMode::None => Ok(()),
@@ -89,7 +77,7 @@ impl WalWriter {
         }
     }
 
-    /// Bytes written to this segment so far (drives rotation).
+    /// Segment size in bytes.
     pub fn size(&self) -> usize {
         self.written
     }
@@ -99,7 +87,7 @@ impl WalWriter {
     }
 }
 
-/// Reads a WAL segment, yielding intact records and stopping at the torn tail.
+/// Reads a segment's intact records and stops at the torn tail.
 pub struct WalReader {
     data: Vec<u8>,
     pos: usize,
@@ -111,29 +99,29 @@ impl WalReader {
         Ok(WalReader { data, pos: 0 })
     }
 
-    /// Byte offset of the first non-intact record (the point a fresh writer would
-    /// truncate to). Equals file length when the whole segment is intact.
+    /// Offset just past the last intact record read. Once `next_record` returns `None`, this is the
+    /// length to truncate the segment to.
     pub fn valid_len(&self) -> usize {
         self.pos
     }
 
-    /// Next intact `(seq, payload)`, or `None` at clean EOF or a torn tail.
+    /// The next `(seq, payload)`, or `None` at a clean end or a torn tail.
     pub fn next_record(&mut self) -> Option<(u64, Vec<u8>)> {
         let buf = &self.data;
         let start = self.pos;
         if start + HEADER_LEN > buf.len() {
-            return None; // truncated header
+            return None;
         }
         let len = u32::from_be_bytes(buf[start..start + 4].try_into().unwrap()) as usize;
         let crc = u32::from_be_bytes(buf[start + 4..start + 8].try_into().unwrap());
         let body_start = start + HEADER_LEN;
         let body_end = body_start.checked_add(len)?;
         if body_end > buf.len() {
-            return None; // truncated body
+            return None;
         }
         let body = &buf[body_start..body_end];
         if crc32c::crc32c(body) != crc {
-            return None; // corrupt → torn tail
+            return None; // torn tail
         }
         if body.len() < SEQ_LEN {
             return None;
@@ -148,7 +136,6 @@ impl WalReader {
 #[cfg(target_os = "macos")]
 fn full_fsync(file: &File) -> Result<()> {
     use std::os::unix::io::AsRawFd;
-    // F_FULLFSYNC asks the drive to flush its write cache (true power-loss barrier).
     let ret = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) };
     if ret == -1 {
         return Err(Error::Io(std::io::Error::last_os_error()));

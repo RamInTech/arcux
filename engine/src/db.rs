@@ -1,37 +1,37 @@
-//! The engine core: wires the WAL, memtables, SSTables and manifest into a single
-//! durable store, and hosts the **group-commit committer**.
+//! The engine core: ties the WAL, memtables, SSTables and manifest into one durable store.
 //!
 //! ## Group commit
 //!
-//! All writes funnel through one committer thread. A writer enqueues its batch and
-//! blocks on a one-shot ack. The committer drains every currently-queued batch into
-//! a *group*, appends them to the WAL, issues a **single `fsync`**, then applies
-//! them to the active memtable and acks every writer. A single writer thread makes
-//! sequence-number assignment and memtable ordering trivially correct; the fsync
-//! cost is amortized across the whole group.
+//! All writes go through one committer thread. A writer queues its request and blocks for an ack.
+//! The committer drains the queue into a group, appends each op to the WAL and applies it to the
+//! active memtable, issues one `fsync` for the group, then acks every writer. A single thread keeps
+//! sequence numbers and memtable order correct, and the group shares the fsync cost.
+//!
+//! A group holding only writes from an [`Engine::without_sync`] handle skips the fsync, for up to
+//! [`MAX_UNSYNCED`].
 //!
 //! ## Flush
 //!
-//! When the active memtable crosses the size threshold the committer **freezes** it
-//! (swaps in a fresh active, rotates the WAL) and flushes it to an SSTable inline,
-//! then advances `last_flushed_seq` and rewrites the manifest. Inline (synchronous)
-//! flush keeps Phase 1 deterministic and free of an extra thread; a background flush
-//! thread is a Phase 1b refinement that arrives with compaction.
+//! When the active memtable reaches the size threshold, the committer freezes it, switches to a new
+//! memtable and WAL segment, and writes the frozen one to an SSTable. It then advances
+//! `last_flushed_seq` in the manifest.
 //!
-//! Read precedence is newest→oldest: active memtable → immutable memtables →
-//! SSTables (newest first). A tombstone at any level is authoritative and shadows
-//! everything below it.
+//! Reads go newest to oldest: active memtable, immutable memtables, SSTables. A tombstone at any
+//! level hides everything below it.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
 use parking_lot::{Mutex, RwLock};
 
 use crate::batch::WriteBatch;
 use crate::error::{Error, Result};
+use crate::fsutil::sync_dir;
 use crate::keys::{Cf, Lock, LockKind};
 use crate::manifest::Manifest;
 use crate::memtable::{MemValue, Memtable};
@@ -39,14 +39,21 @@ use crate::options::Options;
 use crate::sstable::{SstReader, SstWriter};
 use crate::wal::{WalReader, WalWriter};
 
-/// Cap on how many batches one group commit will coalesce.
+/// Most requests one group commit will take.
 const MAX_GROUP: usize = 1024;
 
-/// A Percolator prewrite, evaluated atomically by the committer: it conflict-checks
-/// against the live state and, only if clear, writes the Default value + Lock.
+/// Longest a write that skipped its fsync stays at risk. One flush a second costs almost nothing.
+const MAX_UNSYNCED: Duration = Duration::from_secs(1);
+
+/// Replaces the uncommitted value of a primary that was rolled back. Reads never see it, because no
+/// commit record points to it. It stops a delayed prewrite from reviving the transaction after its
+/// other keys were rolled back, which would let it commit in part.
+const ROLLED_BACK: &[u8] = b"";
+
+/// A Percolator prewrite. The committer conflict-checks it and, if clear, writes value and lock.
 struct PrewriteSpec {
     key: Vec<u8>,
-    /// `crate::keys::Value`-encoded payload written to the Default CF at `start_ts`.
+    /// An encoded [`crate::keys::Value`].
     value: Vec<u8>,
     primary: Vec<u8>,
     start_ts: u64,
@@ -54,65 +61,65 @@ struct PrewriteSpec {
     kind: LockKind,
 }
 
-/// How to resolve a lock: complete its transaction's commit on this key, or roll it
-/// back. Applied only if the key's lock still belongs to `start_ts` (see [`Op`]).
 enum ResolveAction {
     Commit(u64), // commit_ts
     Rollback,
 }
 
-/// A conditional lock-resolution: re-check `key`'s lock at apply time and act only
-/// if it still belongs to `start_ts`. This is essential for correctness — an
-/// unconditional "delete the lock on `key`" would race with another transaction
-/// re-locking `key`, deleting *its* lock and breaking mutual exclusion.
+/// Resolve `key`'s lock, only if it still belongs to `start_ts` when applied. An unconditional
+/// delete could remove a lock another transaction has since taken, breaking mutual exclusion.
 struct ResolveSpec {
     key: Vec<u8>,
     start_ts: u64,
     action: ResolveAction,
 }
 
-/// Work submitted to the committer. `Write` is unconditional; `Prewrite` and
-/// `Resolve` are conditional check-and-sets (the check is serialized through the
-/// single committer, making it atomic without per-key locks).
+/// Work for the committer. `Prewrite` and `Resolve` are check-and-sets: they are atomic without
+/// per-key locks because only the committer thread runs them.
 enum Op {
     Write(WriteBatch),
     Prewrite(PrewriteSpec),
     Resolve(ResolveSpec),
+    /// Writes nothing; its group's fsync makes everything before it durable.
+    Sync,
 }
 
 struct Request {
     op: Op,
+    /// The ack must wait for an fsync.
+    sync: bool,
     ack: Sender<Result<u64>>,
 }
 
-/// Shared engine state, held by both the public [`Engine`] handle and the
-/// committer thread.
+/// State shared by the [`Engine`] handle and the committer thread.
 struct Core {
     opts: Options,
-    /// The mutable memtable receiving new writes.
     active: RwLock<Arc<Memtable>>,
-    /// Frozen memtables awaiting/undergoing flush (oldest first).
+    /// Frozen memtables not yet flushed, oldest first.
     immutable: Mutex<Vec<Arc<Memtable>>>,
-    /// Live SSTables, oldest first; read newest-first via `.iter().rev()`.
+    /// Live SSTables, oldest first.
     sstables: Mutex<Vec<Arc<SstReader>>>,
-    /// The current WAL segment (only the committer appends; lock guards rotation).
+    /// The current WAL segment. Only the committer appends.
     wal: Mutex<WalWriter>,
     /// Last assigned log sequence number.
     seq: AtomicU64,
-    /// Highest seq durably captured in an SSTable.
+    /// WAL records up to this seq are skipped on recovery.
     last_flushed_seq: AtomicU64,
-    /// Next WAL segment file number.
+    /// An append or fsync failed. What reached the disk is then unknown: later records may sit
+    /// behind a torn one, or a later fsync may wrongly report success. So every later request fails.
+    wal_failed: AtomicBool,
+    /// When the oldest write that is not yet durable was appended. Only the committer uses it.
+    unsynced_since: Mutex<Option<Instant>>,
+    /// Next WAL segment number.
     next_seg: AtomicU64,
-    /// Next SSTable file number.
+    /// Next SSTable number.
     next_sst: AtomicU64,
     /// Serializes manifest rewrites.
     manifest_lock: Mutex<()>,
-    /// Makes each batch's memtable application atomic *across column families* with
-    /// respect to concurrent readers. The committer holds the write side around a
-    /// single batch apply (and structural swaps); readers hold the read side for the
-    /// whole of a `get_cf`/`seek_cf`. Without this, the Lock/Default/Write CFs are
-    /// independent skiplists, so a reader could see a commit's lock-delete without
-    /// its Write-insert — reading a stale version and breaking snapshot isolation.
+    /// Makes a batch visible to readers in all CFs at once. The committer holds the write side
+    /// while applying a batch or swapping levels; a reader holds the read side for a whole `get_cf`
+    /// or `seek_cf`. The CFs are separate skiplists, so without this a reader could see a commit's
+    /// lock removed but not its Write record, and return a stale version.
     read_gate: RwLock<()>,
 }
 
@@ -124,26 +131,33 @@ impl Core {
         self.opts.data_dir.join(format!("{n:020}.sst"))
     }
 
-    /// Process a group: per op, append to the WAL and apply to the memtable; one
-    /// `fsync` for the whole group; then (if full) freeze + flush. Returns a result
-    /// per request (a conflicting prewrite yields `Err(Conflict)` and writes nothing).
+    /// Run a group: append and apply each op, fsync once, then rotate and flush if full. Returns
+    /// one result per request; a conflicting prewrite gets `Err(Conflict)` and writes nothing.
     ///
-    /// Ops are applied to the memtable *before* the group fsync so a later op in the
-    /// same group sees an earlier one (e.g. two prewrites of the same key conflict).
-    /// This is safe: nothing is acked until the fsync, and a crash before it drops
-    /// the whole un-acked group atomically (the memtable is in-process).
+    /// Ops are applied before the fsync so that later ops in the group see earlier ones, e.g. two
+    /// prewrites of one key conflict. Nothing is acked until the fsync, and a crash loses the
+    /// memtable along with any records that were not yet durable.
     fn process_group(&self, group: &[Request]) -> Vec<Result<u64>> {
+        if self.wal_failed.load(Ordering::SeqCst) {
+            return group.iter().map(|_| Err(Error::corruption("an earlier WAL write failed"))).collect();
+        }
         let mut results: Vec<Result<u64>> = Vec::with_capacity(group.len());
-        let frozen: Option<Arc<Memtable>>;
+        let frozen: bool;
         {
             let mut wal = self.wal.lock();
             let active = self.active.read().clone();
-            let mut appended = false;
+            let mut unsynced_since = self.unsynced_since.lock();
+            let mut sync = false;
 
             for req in group {
+                sync |= req.sync;
                 let batch = match &req.op {
                     Op::Write(b) => b.clone(),
-                    Op::Prewrite(spec) => match self.check_prewrite(spec.key.as_slice(), spec.start_ts) {
+                    Op::Sync => {
+                        results.push(Ok(0));
+                        continue;
+                    }
+                    Op::Prewrite(spec) => match self.check_prewrite(spec) {
                         Ok(()) => build_prewrite_batch(spec),
                         Err(e) => {
                             results.push(Err(e));
@@ -151,10 +165,11 @@ impl Core {
                         }
                     },
                     Op::Resolve(spec) => match self.current_lock(&spec.key) {
-                        // Act only if the lock still belongs to this start_ts.
-                        Ok(Some(lock)) if lock.start_ts == spec.start_ts => build_resolve_batch(spec),
+                        Ok(Some(lock)) if lock.start_ts == spec.start_ts => {
+                            build_resolve_batch(spec, lock.primary == spec.key)
+                        }
                         Ok(_) => {
-                            results.push(Ok(0)); // stale/gone → safe no-op
+                            results.push(Ok(0)); // the lock is gone or no longer ours
                             continue;
                         }
                         Err(e) => {
@@ -163,46 +178,49 @@ impl Core {
                         }
                     },
                 };
-                let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let seq = self.seq.load(Ordering::SeqCst) + 1;
                 match wal.append(seq, &batch.encode()) {
                     Ok(()) => {
-                        // Apply the whole batch atomically w.r.t. readers (cross-CF).
                         let _gate = self.read_gate.write();
                         active.apply(seq, &batch);
-                        appended = true;
+                        // Last, so everything up to `last_seq` is always visible to readers.
+                        self.seq.store(seq, Ordering::SeqCst);
+                        unsynced_since.get_or_insert_with(Instant::now);
                         results.push(Ok(seq));
                     }
-                    Err(e) => results.push(Err(e)),
-                }
-            }
-
-            // The durability barrier: one fsync for the entire group.
-            if appended {
-                if let Err(e) = wal.sync(self.opts.fsync_mode) {
-                    let msg = e.to_string();
-                    // A sync failure invalidates every just-appended op in the group.
-                    for r in results.iter_mut() {
-                        if r.is_ok() {
-                            *r = Err(Error::corruption(format!("group fsync failed: {msg}")));
-                        }
+                    Err(e) => {
+                        self.wal_failed.store(true, Ordering::SeqCst);
+                        let msg = e.to_string();
+                        results.push(Err(e));
+                        // Nothing in this group was fsynced, so none of it can be acked.
+                        return fail_group(results, group.len(), &format!("WAL append failed: {msg}"));
                     }
-                    return results;
                 }
             }
 
-            frozen = if active.approx_size() >= self.opts.memtable_size_threshold {
-                Some(self.rotate(&mut wal, active))
-            } else {
-                None
-            };
+            // The durability barrier for the whole group. A full segment is always synced, because a
+            // later `sync` covers only the segment current at that time.
+            let full = active.approx_size() >= self.opts.memtable_size_threshold;
+            let overdue = unsynced_since.is_some_and(|t| t.elapsed() >= MAX_UNSYNCED);
+            if unsynced_since.is_some() && (sync || full || overdue) {
+                if let Err(e) = wal.sync(self.opts.fsync_mode) {
+                    self.wal_failed.store(true, Ordering::SeqCst);
+                    return fail_group(results, group.len(), &format!("group fsync failed: {e}"));
+                }
+                *unsynced_since = None;
+            }
+
+            frozen = full;
+            if full {
+                self.rotate(&mut wal, active);
+            }
         }
-        if let Some(m) = frozen {
-            let _ = self.flush_memtable(m); // flush errors surface on the next op/read
+        if frozen && self.flush_frozen().is_ok() {
+            self.remove_flushed_segments();
         }
         results
     }
 
-    /// The current lock on `key`, if any (decoded).
     fn current_lock(&self, key: &[u8]) -> Result<Option<Lock>> {
         match self.get_cf(Cf::Lock, key)? {
             Some(b) => Ok(Some(Lock::decode(&b).ok_or_else(|| Error::corruption("lock decode"))?)),
@@ -210,30 +228,51 @@ impl Core {
         }
     }
 
-    /// Percolator prewrite conflict checks against the live state (all levels):
-    /// abort if a commit newer than our snapshot exists, or any lock is present.
-    fn check_prewrite(&self, key: &[u8], start_ts: u64) -> Result<()> {
-        // Write-after-snapshot: newest commit on `key` with commit_ts >= start_ts.
-        let newest = self.seek_cf(Cf::Write, &crate::keys::encode_data_key(key, u64::MAX))?;
-        if let Some((wkey, _)) = newest {
-            if let Some((wuser, commit_ts)) = crate::keys::decode_data_key(&wkey) {
-                if wuser == key && commit_ts >= start_ts {
-                    return Err(Error::conflict("write conflict: a newer commit exists"));
-                }
-            }
+    fn newest_commit_ts(&self, key: &[u8]) -> Result<Option<u64>> {
+        let seek = crate::keys::encode_data_key(key, u64::MAX);
+        let found = self.seek_cf(Cf::Write, &seek)?;
+        Ok(found.and_then(|(wkey, _)| crate::keys::version_of_same_key(&wkey, &seek)))
+    }
+
+    /// Prewrite conflict check: fail if `key` has a commit at or after `start_ts`, or another
+    /// transaction's lock, or if this transaction was already rolled back.
+    fn check_prewrite(&self, spec: &PrewriteSpec) -> Result<()> {
+        let (key, start_ts) = (spec.key.as_slice(), spec.start_ts);
+        if self.newest_commit_ts(key)?.is_some_and(|ts| ts >= start_ts) {
+            return Err(Error::conflict("write conflict: a newer commit exists"));
         }
-        // Concurrent txn: any lock already on `key`.
-        if self.get_cf(Cf::Lock, key)?.is_some() {
-            return Err(Error::conflict("key is already locked by another transaction"));
+        match self.current_lock(key)? {
+            // Its own lock: the prewrite is a repeat, whose first reply was lost.
+            Some(lock) if lock.start_ts == start_ts => return Ok(()),
+            Some(_) => return Err(Error::conflict("key is already locked by another transaction")),
+            None => {}
+        }
+        if key == spec.primary {
+            let value = self.get_cf(Cf::Default, &crate::keys::encode_data_key(key, start_ts))?;
+            if value.as_deref() == Some(ROLLED_BACK) {
+                return Err(Error::conflict("the transaction was already rolled back"));
+            }
         }
         Ok(())
     }
 
-    /// Merged forward seek across all levels: the smallest CF key ≥ `from`, with the
-    /// newest level winning on ties. Powers MVCC "newest visible version".
-    fn seek_cf(&self, cf: Cf, from: &[u8]) -> Result<Option<(Vec<u8>, MemValue)>> {
-        // Collect one candidate per source, tagged newest-first by `rank` (lower =
-        // newer). The winner is the smallest key, ties broken by lower rank.
+    /// The smallest live CF key `>= from` across all levels, skipping tombstones.
+    fn seek_cf(&self, cf: Cf, from: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let mut next = self.seek_entry(cf, from)?;
+        while let Some((mut key, value)) = next {
+            if let MemValue::Put(value) = value {
+                return Ok(Some((key, value)));
+            }
+            key.push(0); // the smallest key after this one
+            next = self.seek_entry(cf, &key)?;
+        }
+        Ok(None)
+    }
+
+    /// The smallest CF key `>= from` across all levels, tombstones included. The newest level wins
+    /// ties.
+    fn seek_entry(&self, cf: Cf, from: &[u8]) -> Result<Option<(Vec<u8>, MemValue)>> {
+        // One candidate per level. A lower `rank` is a newer level and wins ties.
         let _gate = self.read_gate.read();
         let mut cands: Vec<(Vec<u8>, MemValue, u64)> = Vec::new();
         let mut rank = 0u64;
@@ -267,40 +306,80 @@ impl Core {
             .map(|(k, v, _)| (k, v)))
     }
 
-    /// Swap in a fresh active memtable, queue the old one for flush, and rotate to a
-    /// new WAL segment. Returns the frozen memtable. Called only by the committer,
-    /// holding the WAL lock.
-    fn rotate(&self, wal: &mut WalWriter, frozen: Arc<Memtable>) -> Arc<Memtable> {
-        {
-            // Swap active + enqueue the frozen memtable atomically w.r.t. readers.
-            let _gate = self.read_gate.write();
-            *self.active.write() = Arc::new(Memtable::new());
-            self.immutable.lock().push(frozen.clone());
+    /// Every live entry of `cf` in `[start, end)`; an empty `end` is unbounded. Reads each level
+    /// once, so it is much cheaper than repeated seeks. Writes to the range must be paused, because
+    /// the levels are read without the read gate.
+    fn range_cf(&self, cf: Cf, start: &[u8], end: &[u8]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+        let (ssts, memtables) = {
+            let _gate = self.read_gate.read();
+            let ssts = self.sstables.lock().clone();
+            let mut memtables = self.immutable.lock().clone();
+            memtables.push(self.active.read().clone());
+            (ssts, memtables)
+        };
+
+        // Oldest level first, so newer entries overwrite.
+        let mut merged = BTreeMap::new();
+        for s in ssts {
+            merged.extend(s.range(cf, start, end)?);
         }
-        let n = self.next_seg.fetch_add(1, Ordering::SeqCst);
-        // If rotation fails we keep writing to the old segment; surface lazily.
-        if let Ok(w) = WalWriter::create(self.segment_path(n)) {
-            *wal = w;
+        for m in memtables {
+            merged.extend(m.range_cf(cf, start, end));
         }
-        frozen
+        Ok(merged.into_iter().filter_map(|(k, v)| Some((k, v.into_present()?))).collect())
     }
 
-    /// Persist a frozen memtable to an SSTable, install its reader, advance the
-    /// flushed watermark, rewrite the manifest, then drop it from the immutable
-    /// queue. Order matters: the SSTable is readable *before* the memtable is
-    /// forgotten, so a concurrent reader never sees a gap.
+    /// Switch to a new active memtable and WAL segment, and queue the old memtable for flush.
+    /// Called only by the committer, holding the WAL lock.
+    fn rotate(&self, wal: &mut WalWriter, frozen: Arc<Memtable>) {
+        {
+            // Swap and enqueue under the gate, so readers never miss the frozen memtable.
+            let _gate = self.read_gate.write();
+            *self.active.write() = Arc::new(Memtable::new());
+            self.immutable.lock().push(frozen);
+        }
+        let n = self.next_seg.fetch_add(1, Ordering::SeqCst);
+        // If the new segment cannot be created, keep appending to the old one. Recovery replays
+        // both.
+        if let Ok(w) = WalWriter::create(self.segment_path(n)) {
+            sync_dir(&self.opts.data_dir);
+            *wal = w;
+        }
+    }
+
+    /// Flush every frozen memtable, oldest first. Stops at a failure: that memtable stays readable
+    /// and is tried again at the next rotation. Skipping it would mark its writes as flushed.
+    fn flush_frozen(&self) -> Result<()> {
+        loop {
+            let Some(oldest) = self.immutable.lock().first().cloned() else { return Ok(()) };
+            self.flush_memtable(oldest)?;
+        }
+    }
+
+    /// Delete every WAL segment but the current one. Only valid once no frozen memtable is left,
+    /// because then the SSTables hold everything in the older segments.
+    fn remove_flushed_segments(&self) {
+        let wal = self.wal.lock();
+        for (_, path) in list_numbered(&self.opts.data_dir, ".wal").unwrap_or_default() {
+            if path != wal.path() {
+                let _ = std::fs::remove_file(path); // recovery deletes any left behind
+            }
+        }
+    }
+
+    /// Write a frozen memtable to an SSTable and record it in the manifest. The SSTable becomes
+    /// readable before the memtable is dropped, so readers never see a gap.
     fn flush_memtable(&self, frozen: Arc<Memtable>) -> Result<()> {
         if !frozen.is_empty() {
             let n = self.next_sst.fetch_add(1, Ordering::SeqCst);
             let path = self.sst_path(n);
-            write_sst(&path, &frozen)?; // slow IO, outside the gate
+            write_sst(&path, &frozen)?; // slow I/O, so outside the gate
             let reader = Arc::new(SstReader::open(&path, n)?);
             let _gate = self.read_gate.write();
             self.sstables.lock().push(reader);
         }
         self.last_flushed_seq.fetch_max(frozen.max_seq(), Ordering::SeqCst);
         self.persist_manifest()?;
-        // Now safe to forget the in-memory copy (atomic w.r.t. readers).
         let _gate = self.read_gate.write();
         let mut imm = self.immutable.lock();
         if let Some(pos) = imm.iter().position(|m| Arc::ptr_eq(m, &frozen)) {
@@ -319,9 +398,9 @@ impl Core {
         m.store(&self.opts.data_dir)
     }
 
-    /// Read a CF key across all levels, returning the first authoritative hit.
+    /// Read a CF key across all levels. The newest entry wins, and a tombstone gives `None`.
     fn get_cf(&self, cf: Cf, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        // Hold the read gate for the whole traversal so no batch applies mid-read.
+        // Held for the whole traversal so no batch applies mid-read.
         let _gate = self.read_gate.read();
         let active = self.active.read().clone();
         if let Some(v) = active.get_cf(cf, key) {
@@ -345,13 +424,21 @@ impl Core {
     }
 }
 
-/// Parse a zero-padded numeric filename like `00000000000000000007.wal`.
+/// The results of a group whose WAL write failed: an error for each of its `len` requests.
+fn fail_group(mut results: Vec<Result<u64>>, len: usize, why: &str) -> Vec<Result<u64>> {
+    for r in results.iter_mut().filter(|r| r.is_ok()) {
+        *r = Err(Error::corruption(why));
+    }
+    results.resize_with(len, || Err(Error::corruption(why)));
+    results
+}
+
+/// Parse a name like `00000000000000000007.wal`.
 fn parse_numbered(path: &Path, ext: &str) -> Option<u64> {
     path.file_name()?.to_str()?.strip_suffix(ext)?.parse::<u64>().ok()
 }
 
-/// List `dir`'s files with the given extension (e.g. `".wal"`), sorted ascending
-/// by their numeric stem.
+/// Files in `dir` ending in `ext` (e.g. `".wal"`), sorted by number.
 fn list_numbered(dir: &Path, ext: &str) -> Result<Vec<(u64, PathBuf)>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir)? {
@@ -364,8 +451,8 @@ fn list_numbered(dir: &Path, ext: &str) -> Result<Vec<(u64, PathBuf)>> {
     Ok(out)
 }
 
-/// Build an SSTable from a frozen memtable: CFs in id order (Default, Write, Lock),
-/// each already key-sorted, prefixed with the CF id so the union is globally sorted.
+/// Write a memtable to an SSTable. CFs go in id order with a CF-id key prefix, so the whole file is
+/// sorted.
 fn write_sst(path: &Path, mem: &Memtable) -> Result<()> {
     let mut w = SstWriter::create(path)?;
     for cf in Cf::ALL {
@@ -379,8 +466,7 @@ fn write_sst(path: &Path, mem: &Memtable) -> Result<()> {
     w.finish()
 }
 
-/// Build the batch for a validated lock resolution (commit-forward or rollback).
-fn build_resolve_batch(spec: &ResolveSpec) -> WriteBatch {
+fn build_resolve_batch(spec: &ResolveSpec, is_primary: bool) -> WriteBatch {
     let mut b = WriteBatch::new();
     match spec.action {
         ResolveAction::Commit(commit_ts) => {
@@ -393,13 +479,17 @@ fn build_resolve_batch(spec: &ResolveSpec) -> WriteBatch {
         }
         ResolveAction::Rollback => {
             b.delete(Cf::Lock, spec.key.clone());
-            b.delete(Cf::Default, crate::keys::encode_data_key(&spec.key, spec.start_ts));
+            let data_key = crate::keys::encode_data_key(&spec.key, spec.start_ts);
+            if is_primary {
+                b.put(Cf::Default, data_key, ROLLED_BACK.to_vec());
+            } else {
+                b.delete(Cf::Default, data_key);
+            }
         }
     }
     b
 }
 
-/// Build the atomic Default+Lock batch for a passing prewrite.
 fn build_prewrite_batch(spec: &PrewriteSpec) -> WriteBatch {
     let mut b = WriteBatch::new();
     b.put(Cf::Default, crate::keys::encode_data_key(&spec.key, spec.start_ts), spec.value.clone());
@@ -415,12 +505,16 @@ fn build_prewrite_batch(spec: &PrewriteSpec) -> WriteBatch {
 
 fn run_committer(core: Arc<Core>, rx: Receiver<Request>) {
     loop {
-        // Block for the first request; a closed channel (all senders dropped) = shutdown.
-        let first = match rx.recv() {
-            Ok(r) => r,
-            Err(_) => break,
+        let deadline = core.unsynced_since.lock().map(|t| t + MAX_UNSYNCED);
+        let first = match deadline {
+            Some(at) => rx.recv_deadline(at),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
-        let mut group = vec![first];
+        let mut group = match first {
+            Ok(r) => vec![r],
+            Err(RecvTimeoutError::Timeout) => Vec::new(), // the empty group flushes what is overdue
+            Err(RecvTimeoutError::Disconnected) => break, // the engine was dropped
+        };
         while group.len() < MAX_GROUP {
             match rx.try_recv() {
                 Ok(r) => group.push(r),
@@ -434,35 +528,35 @@ fn run_committer(core: Arc<Core>, rx: Receiver<Request>) {
     }
 }
 
-/// A handle to an open engine. The committer thread is joined on drop.
+/// An open engine. Dropping it finishes queued writes and joins the committer thread.
 pub struct Engine {
     core: Arc<Core>,
     submit: Option<Sender<Request>>,
     committer: Option<JoinHandle<()>>,
+    /// Whether this handle's writes wait for the fsync.
+    sync: bool,
+    /// Set for a [`without_sync`](Engine::without_sync) handle. Keeps the committer's owner alive.
+    _owner: Option<Arc<Engine>>,
 }
 
 impl Engine {
-    /// Open (creating if absent) an engine rooted at `opts.data_dir`, **recovering**
-    /// any existing state:
+    /// Open the engine at `opts.data_dir`, creating it if absent and recovering existing state:
     ///
-    /// 1. load the manifest → the set of live SSTables and `last_flushed_seq`;
-    /// 2. open those SSTables;
-    /// 3. replay every WAL record with `seq > last_flushed_seq` (records at-or-below
-    ///    the watermark are already in an SSTable) into a fresh active memtable,
-    ///    stopping each segment at its torn tail;
-    /// 4. reclaim fully-flushed WAL segments and orphan SSTables (an SSTable written
-    ///    but not yet recorded in the manifest before a crash — its data is still in
-    ///    the WAL and replays in step 3).
+    /// 1. Load the manifest.
+    /// 2. Open its live SSTables.
+    /// 3. Replay WAL records with `seq > last_flushed_seq` into a new memtable, stopping each
+    ///    segment at its torn tail.
+    /// 4. Delete fully flushed WAL segments and orphan SSTables. An orphan was written but not
+    ///    recorded in the manifest before a crash; its data was replayed from the WAL in step 3.
     ///
-    /// The resulting state equals exactly the set of writes that were fsync-acked
-    /// before the crash: no acknowledged write is lost, none is duplicated.
+    /// Every acknowledged write is recovered. A write that reached the WAL but was never
+    /// acknowledged may be recovered too.
     pub fn open(opts: Options) -> Result<Engine> {
         std::fs::create_dir_all(&opts.data_dir)?;
         let dir = opts.data_dir.clone();
         let manifest = Manifest::load(&dir)?;
         let last_flushed = manifest.last_flushed_seq;
 
-        // (1,2) Open live SSTables.
         let mut sstables = Vec::with_capacity(manifest.sstables.len());
         let mut max_sst_no = 0u64;
         for &n in &manifest.sstables {
@@ -470,7 +564,6 @@ impl Engine {
             max_sst_no = max_sst_no.max(n);
         }
 
-        // (3) Replay WAL into a fresh active memtable.
         let active = Arc::new(Memtable::new());
         let segments = list_numbered(&dir, ".wal")?;
         let mut max_seq = last_flushed;
@@ -489,24 +582,23 @@ impl Engine {
                     active.apply(seq, &batch);
                 }
             }
-            // A segment with no records above the watermark is fully captured in
-            // SSTables and safe to delete.
+            // No records above the watermark: everything here is already in SSTables.
             if !has_live {
                 reclaimable_segs.push(path.clone());
             }
         }
 
-        // A fresh segment receives subsequent writes (never append to a torn tail).
+        // Start a new segment. Records appended after a torn tail would never be replayed.
         let new_seg = max_seg_no + 1;
         let wal = WalWriter::create(dir.join(format!("{new_seg:020}.wal")))?;
+        sync_dir(&dir);
 
-        // (4) Reclaim. Safe only after the new segment exists and replay is done.
         for p in reclaimable_segs {
             let _ = std::fs::remove_file(p);
         }
         for (n, path) in list_numbered(&dir, ".sst")? {
             if !manifest.sstables.contains(&n) {
-                let _ = std::fs::remove_file(path); // orphan SSTable; data is in the WAL
+                let _ = std::fs::remove_file(path);
             }
         }
 
@@ -518,6 +610,8 @@ impl Engine {
             wal: Mutex::new(wal),
             seq: AtomicU64::new(max_seq),
             last_flushed_seq: AtomicU64::new(last_flushed),
+            wal_failed: AtomicBool::new(false),
+            unsynced_since: Mutex::new(None),
             next_seg: AtomicU64::new(new_seg + 1),
             next_sst: AtomicU64::new(max_sst_no + 1),
             manifest_lock: Mutex::new(()),
@@ -528,23 +622,50 @@ impl Engine {
             let core = core.clone();
             thread::spawn(move || run_committer(core, rx))
         };
-        Ok(Engine { core, submit: Some(tx), committer: Some(committer) })
+        Ok(Engine { core, submit: Some(tx), committer: Some(committer), sync: true, _owner: None })
+    }
+
+    /// A handle on the same engine whose writes are acked before they are durable. Only for a caller
+    /// that can redo them after a crash, such as Raft, which replays its own log. A crash loses at
+    /// most the last [`MAX_UNSYNCED`] of writes, newest first. [`sync`](Self::sync) makes them
+    /// durable at once.
+    pub fn without_sync(engine: &Arc<Engine>) -> Engine {
+        Engine {
+            core: engine.core.clone(),
+            submit: engine.submit.clone(),
+            committer: None,
+            sync: false,
+            _owner: Some(engine.clone()),
+        }
+    }
+
+    /// Make every write acked so far durable.
+    pub fn sync(&self) -> Result<()> {
+        self.request(Op::Sync, true).map(|_| ())
     }
 
     fn submit(&self, op: Op) -> Result<u64> {
+        self.request(op, self.sync)
+    }
+
+    fn request(&self, op: Op, sync: bool) -> Result<u64> {
         let (ack_tx, ack_rx) = bounded(1);
         self.submit
             .as_ref()
             .expect("engine is open")
-            .send(Request { op, ack: ack_tx })
+            .send(Request { op, sync, ack: ack_tx })
             .map_err(|_| Error::corruption("engine committer stopped"))?;
         ack_rx
             .recv()
             .map_err(|_| Error::corruption("committer dropped ack"))?
     }
 
-    /// Durably apply an atomic batch; returns the assigned log sequence number.
-    /// Blocks until the batch is fsync'd (group-committed).
+    /// When `key` was last committed, or `None` if it never was.
+    pub fn newest_commit_ts(&self, key: &[u8]) -> Result<Option<u64>> {
+        self.core.newest_commit_ts(key)
+    }
+
+    /// Apply an atomic batch and return its log sequence number. Blocks until it is fsync'd.
     pub fn write(&self, batch: WriteBatch) -> Result<u64> {
         if batch.is_empty() {
             return Ok(self.core.seq.load(Ordering::SeqCst));
@@ -552,10 +673,8 @@ impl Engine {
         self.submit(Op::Write(batch))
     }
 
-    /// Percolator prewrite of a single key: atomically conflict-check then write the
-    /// Default value + Lock. Returns `Err(Error::Conflict)` if another commit newer
-    /// than `start_ts` exists or the key is already locked. `value` is a
-    /// [`crate::keys::Value`] (Put or Delete tombstone).
+    /// Percolator prewrite of one key: conflict-check, then write the value and lock atomically.
+    /// Returns `Err(Conflict)` if the key is locked or has a commit at or after `start_ts`.
     pub fn prewrite_one(
         &self,
         key: &[u8],
@@ -578,21 +697,19 @@ impl Engine {
         }))
     }
 
-    /// Conditionally complete a transaction's commit on `key` (write the Write
-    /// record + drop the lock) — but only if `key`'s lock still belongs to
-    /// `start_ts`. A no-op if the lock has changed or is gone. Used both for lazy
-    /// secondary finalization and for reader-driven roll-forward.
-    pub fn resolve_commit(&self, key: &[u8], start_ts: u64, commit_ts: u64) -> Result<()> {
-        self.submit(Op::Resolve(ResolveSpec {
+    /// Commit `key`: write its Write record and drop its lock. Does nothing and returns `false`
+    /// unless the lock still belongs to `start_ts`.
+    pub fn resolve_commit(&self, key: &[u8], start_ts: u64, commit_ts: u64) -> Result<bool> {
+        let seq = self.submit(Op::Resolve(ResolveSpec {
             key: key.to_vec(),
             start_ts,
             action: ResolveAction::Commit(commit_ts),
         }))?;
-        Ok(())
+        Ok(seq != 0)
     }
 
-    /// Conditionally roll `key` back (drop the lock + uncommitted Default value) —
-    /// only if its lock still belongs to `start_ts`. A no-op otherwise.
+    /// Roll `key` back: drop its lock and uncommitted value. A no-op unless the lock still belongs
+    /// to `start_ts`.
     pub fn resolve_rollback(&self, key: &[u8], start_ts: u64) -> Result<()> {
         self.submit(Op::Resolve(ResolveSpec {
             key: key.to_vec(),
@@ -602,33 +719,36 @@ impl Engine {
         Ok(())
     }
 
-    /// Raw column-family point read across the active + immutable memtables and all
-    /// SSTables (exact key). MVCC version resolution layers on top (see `mvcc`).
+    /// Exact read of a CF key across all levels, without MVCC (see [`crate::mvcc`]).
     pub fn get_cf_raw(&self, cf: Cf, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.core.get_cf(cf, key)
     }
 
-    /// Merged forward seek: the smallest CF key ≥ `from` across all levels, newest
-    /// level winning ties. Used by the MVCC read path.
-    pub fn seek_cf_raw(&self, cf: Cf, from: &[u8]) -> Result<Option<(Vec<u8>, MemValue)>> {
+    /// The smallest live CF key `>= from` across all levels, skipping tombstones.
+    pub fn seek_cf_raw(&self, cf: Cf, from: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         self.core.seek_cf(cf, from)
+    }
+
+    /// Every live entry of `cf` in `[start, end)`; an empty `end` is unbounded. The caller must
+    /// ensure nothing writes to the range meanwhile.
+    pub fn range_cf_raw(&self, cf: Cf, start: &[u8], end: &[u8]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+        self.core.range_cf(cf, start, end)
     }
 
     pub fn options(&self) -> &Options {
         &self.core.opts
     }
 
-    /// The most recently assigned log sequence number.
+    /// The last assigned log sequence number.
     pub fn last_seq(&self) -> u64 {
         self.core.seq.load(Ordering::SeqCst)
     }
 
-    /// Highest seq durably captured in an SSTable.
+    /// WAL records up to this seq are skipped on recovery.
     pub fn last_flushed_seq(&self) -> u64 {
         self.core.last_flushed_seq.load(Ordering::SeqCst)
     }
 
-    /// Number of live SSTables (test/introspection helper).
     pub fn sstable_count(&self) -> usize {
         self.core.sstables.lock().len()
     }
@@ -636,8 +756,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        // Close the submit channel so the committer's `recv` errors and it exits,
-        // then join it so all queued writes have been persisted.
+        // Closing the channel lets the committer drain the queue and exit.
         self.submit.take();
         if let Some(h) = self.committer.take() {
             let _ = h.join();
@@ -699,7 +818,6 @@ mod tests {
     #[test]
     fn flush_persists_and_reads_back_from_sstables() {
         let dir = tempfile::tempdir().unwrap();
-        // Tiny threshold forces many freezes/flushes.
         let eng = Engine::open(Options::new(dir.path()).with_memtable_threshold(256)).unwrap();
         for i in 0..200u64 {
             let mut b = WriteBatch::new();
@@ -709,7 +827,7 @@ mod tests {
         assert!(eng.sstable_count() > 1, "expected multiple SSTables");
         assert!(eng.last_flushed_seq() > 0);
 
-        // Every key must still be readable — now served from SSTables.
+        // Every key must still be readable, now from SSTables.
         for i in 0..200u64 {
             assert_eq!(
                 eng.get_cf_raw(Cf::Default, format!("key{i:04}").as_bytes()).unwrap(),
@@ -718,7 +836,6 @@ mod tests {
             );
         }
 
-        // The manifest on disk reflects the live SSTables.
         let m = Manifest::load(dir.path()).unwrap();
         assert_eq!(m.sstables.len(), eng.sstable_count());
         assert_eq!(m.last_flushed_seq, eng.last_flushed_seq());
@@ -729,16 +846,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let eng = Engine::open(Options::new(dir.path()).with_memtable_threshold(64)).unwrap();
 
-        // First flush: put k -> v.
         let mut b = WriteBatch::new();
         b.put(Cf::Default, b"k".to_vec(), b"v".to_vec());
-        b.put(Cf::Default, b"filler1".to_vec(), vec![b'a'; 64]); // force a freeze
+        b.put(Cf::Default, b"filler1".to_vec(), vec![b'a'; 64]); // force a flush
         eng.write(b).unwrap();
 
-        // Second flush: delete k.
         let mut b2 = WriteBatch::new();
         b2.delete(Cf::Default, b"k".to_vec());
-        b2.put(Cf::Default, b"filler2".to_vec(), vec![b'b'; 64]); // force another freeze
+        b2.put(Cf::Default, b"filler2".to_vec(), vec![b'b'; 64]); // force another flush
         eng.write(b2).unwrap();
 
         assert!(eng.sstable_count() >= 2);

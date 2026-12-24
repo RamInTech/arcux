@@ -1,10 +1,7 @@
-//! A minimal monotonic timestamp source — a stand-in for the Placement Driver's
-//! Timestamp Oracle (TSO) that arrives in Phase 3/4.
+//! An in-process timestamp source, for an engine used without the Placement Driver.
 //!
-//! Every call to [`Tso::now`] returns a strictly larger value, so timestamps drawn
-//! for `start_ts` and (later) `commit_ts` are globally ordered and `commit_ts >
-//! start_ts` always holds — exactly the property Percolator's snapshot isolation
-//! depends on.
+//! Each [`Tso::now`] is strictly larger than the last, so a `commit_ts` taken after its `start_ts`
+//! is always greater. Percolator's snapshot isolation depends on this.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,12 +11,11 @@ pub struct Tso {
 }
 
 impl Tso {
-    /// Start issuing timestamps from 1 (0 is reserved as "before everything").
+    /// Starts at 1; 0 is reserved as "before everything".
     pub fn new() -> Tso {
         Tso { next: AtomicU64::new(1) }
     }
 
-    /// Allocate the next strictly-monotonic timestamp.
     pub fn now(&self) -> u64 {
         self.next.fetch_add(1, Ordering::SeqCst)
     }

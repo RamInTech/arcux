@@ -1,12 +1,11 @@
-//! [`WriteBatch`] — an atomic group of mutations across column families.
+//! [`WriteBatch`]: an atomic group of mutations across column families.
 //!
-//! A batch is the unit of atomicity in the engine: it is written to the WAL as a
-//! single framed record and applied to the memtable all-or-nothing. Percolator
-//! relies on this — e.g. "write the primary's Write-CF record AND erase its lock"
-//! is one batch, so a crash can never leave the commit half-applied.
+//! A batch is one WAL record and is applied to the memtable all-or-nothing. Percolator relies on
+//! this: writing the primary's Write record and dropping its lock is one batch, so a crash cannot
+//! leave a commit half-applied.
 
 use crate::encoding::{get_length_prefixed, put_length_prefixed};
-use crate::keys::Cf;
+use crate::keys::{lower_bound, Cf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteOp {
@@ -53,19 +52,28 @@ impl WriteBatch {
         self.ops.push(WriteOp::Delete { cf, key: key.into() });
     }
 
+    /// Drop the ops whose user key is outside `[start, end)`; an empty `end` is unbounded.
+    pub fn retain_range(&mut self, start: &[u8], end: &[u8]) {
+        let bounds = Cf::ALL.map(|cf| (lower_bound(cf, start), lower_bound(cf, end)));
+        self.ops.retain(|op| {
+            let (from, to) = &bounds[op.cf() as usize];
+            op.key() >= from.as_slice() && (end.is_empty() || op.key() < to.as_slice())
+        });
+    }
+
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
     }
     pub fn len(&self) -> usize {
         self.ops.len()
     }
-    /// Rough in-memory footprint, used to drive memtable freeze decisions.
+    /// Rough in-memory size in bytes.
     pub fn approx_size(&self) -> usize {
         self.ops.iter().map(WriteOp::approx_size).sum()
     }
 
-    /// Serialize the batch body (no seq, no frame): `[count:u32]` then per op
-    /// `[op:u8][cf:u8][klen:u32][key]([vlen:u32][value] for Put)`.
+    /// Encode as `[count:u32]`, then per op `[op:u8][cf:u8][klen:u32][key]`, plus
+    /// `[vlen:u32][value]` for a Put. The WAL adds the seq and the frame.
     pub fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         buf.extend_from_slice(&(self.ops.len() as u32).to_be_bytes());
@@ -87,7 +95,7 @@ impl WriteBatch {
         buf
     }
 
-    /// Inverse of [`WriteBatch::encode`]. Returns `None` on malformed input.
+    /// Inverse of [`WriteBatch::encode`]. `None` on malformed input.
     pub fn decode(buf: &[u8]) -> Option<WriteBatch> {
         if buf.len() < 4 {
             return None;

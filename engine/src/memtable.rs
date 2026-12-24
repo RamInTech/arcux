@@ -1,9 +1,4 @@
-//! In-memory write buffer: per-CF concurrent skiplists.
-//!
-//! Per the project plan we use `crossbeam-skiplist` rather than hand-rolling the
-//! lock-free skiplist (A1 targets the LSM/WAL machinery, not generic containers).
-//! Each column family is its own ordered map; a `Memtable` owns all three and
-//! shares a single WAL with its siblings via the engine's committer.
+//! In-memory write buffer: one concurrent skiplist per column family.
 
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -13,8 +8,8 @@ use crossbeam_skiplist::SkipMap;
 use crate::batch::{WriteBatch, WriteOp};
 use crate::keys::Cf;
 
-/// A stored memtable value. `Delete` is a tombstone that *shadows* older entries
-/// in lower memtables / SSTables (it is not the same as simply being absent).
+/// A stored value. `Delete` is a tombstone: it shadows older entries in lower levels, which an
+/// absent key does not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MemValue {
     Put(Vec<u8>),
@@ -25,7 +20,7 @@ const MV_PUT: u8 = 0;
 const MV_DELETE: u8 = 1;
 
 impl MemValue {
-    /// Collapse to an optional value, treating a tombstone as "absent".
+    /// The value, or `None` for a tombstone.
     #[inline]
     pub fn into_present(self) -> Option<Vec<u8>> {
         match self {
@@ -34,7 +29,7 @@ impl MemValue {
         }
     }
 
-    /// Tagged encoding stored as the value bytes inside an SSTable entry.
+    /// The tagged encoding used for SSTable values.
     pub fn encode(&self) -> Vec<u8> {
         match self {
             MemValue::Put(v) => {
@@ -76,8 +71,8 @@ impl Memtable {
         &self.cfs[cf as usize]
     }
 
-    /// Apply an atomic batch at log sequence `seq`. Safe to call concurrently
-    /// (skiplist inserts take `&self`), though the engine drives it single-threaded.
+    /// Apply a batch at log sequence `seq`. Readers can see it half-applied unless the caller
+    /// excludes them (the engine uses its read gate).
     pub fn apply(&self, seq: u64, batch: &WriteBatch) {
         let mut added = 0usize;
         for op in &batch.ops {
@@ -97,23 +92,34 @@ impl Memtable {
         self.max_seq.fetch_max(seq, Ordering::Relaxed);
     }
 
-    /// Exact point lookup. `Some(Delete)` = tombstone present (authoritative,
-    /// shadows lower levels); `None` = not in this memtable at all.
+    /// Exact lookup. `Some(Delete)` is authoritative and shadows lower levels. `None` means this
+    /// memtable knows nothing about the key.
     pub fn get_cf(&self, cf: Cf, key: &[u8]) -> Option<MemValue> {
         self.cf(cf).get(key).map(|e| e.value().clone())
     }
 
-    /// Forward seek: the smallest key ≥ `from` in `cf`, returned by value. Because
-    /// data keys embed a *descending* timestamp, seeking to `encode_data_key(user,
-    /// read_ts)` lands on the newest version at-or-after `read_ts` — the MVCC
-    /// "latest visible" primitive.
+    /// The smallest key `>= from` in `cf`. Timestamps are encoded descending, so seeking to
+    /// `encode_data_key(user, read_ts)` finds the newest version at or before `read_ts`.
     pub fn seek_cf(&self, cf: Cf, from: &[u8]) -> Option<(Vec<u8>, MemValue)> {
         self.cf(cf)
             .lower_bound(Bound::Included(from))
             .map(|e| (e.key().clone(), e.value().clone()))
     }
 
-    /// Iterate every entry of `cf` in key order (used when flushing to an SSTable).
+    /// The entries of `cf` in `[start, end)`; an empty `end` is unbounded.
+    pub fn range_cf<'a>(
+        &'a self,
+        cf: Cf,
+        start: &'a [u8],
+        end: &'a [u8],
+    ) -> impl Iterator<Item = (Vec<u8>, MemValue)> + 'a {
+        self.cf(cf)
+            .range::<[u8], _>((Bound::Included(start), Bound::Unbounded))
+            .take_while(move |e| end.is_empty() || e.key().as_slice() < end)
+            .map(|e| (e.key().clone(), e.value().clone()))
+    }
+
+    /// Every entry of `cf` in key order.
     pub fn iter_cf(&self, cf: Cf) -> impl Iterator<Item = (Vec<u8>, MemValue)> + '_ {
         self.cf(cf).iter().map(|e| (e.key().clone(), e.value().clone()))
     }
@@ -153,9 +159,7 @@ mod tests {
         assert_eq!(m.get_cf(Cf::Default, b"missing"), None);
         assert_eq!(m.max_seq(), 5);
 
-        // seek("b") -> first key >= "b" is "c"
         assert_eq!(m.seek_cf(Cf::Default, b"b"), Some((b"c".to_vec(), MemValue::Put(b"3".to_vec()))));
-        // seek past the end -> None
         assert_eq!(m.seek_cf(Cf::Default, b"z"), None);
     }
 

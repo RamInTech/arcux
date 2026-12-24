@@ -1,4 +1,4 @@
-//! Engine error type. Library-style: every fallible path returns [`Result`].
+//! Engine error type.
 
 use std::io;
 
@@ -9,21 +9,19 @@ pub enum Error {
     #[error("i/o error: {0}")]
     Io(#[from] io::Error),
 
-    /// On-disk data failed an integrity check (CRC mismatch, bad magic, truncated
-    /// record that is *not* a recoverable torn tail, etc.).
+    /// On-disk data failed an integrity check. A torn WAL tail is not corruption. Also used for a
+    /// failed group fsync and a stopped committer.
     #[error("corruption: {0}")]
     Corruption(String),
 
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
-    /// Percolator prewrite conflict: another txn holds a lock on the key, or a
-    /// commit newer than our `start_ts` exists (write-after-snapshot).
+    /// Percolator prewrite conflict: the key is locked, or it has a commit newer than `start_ts`.
     #[error("transaction conflict: {0}")]
     Conflict(String),
 
-    /// A leftover lock was encountered whose primary is still pending with a
-    /// valid TTL; the caller should back off and retry.
+    /// The lock's transaction is still pending. Back off and retry.
     #[error("key is locked (txn still in flight): {0}")]
     KeyIsLocked(String),
 }

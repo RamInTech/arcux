@@ -1,26 +1,20 @@
 //! Single-node Percolator transactions.
 //!
-//! A transaction is a set of [`Mutation`]s with one designated **primary** key
-//! (`mutations[0]`). Commit is two-phase:
+//! A transaction is a set of [`Mutation`]s; the key of `mutations[0]` is its primary. Commit is
+//! two-phase:
 //!
-//! * **Prewrite** every key (primary first): atomically conflict-check and, if clear,
-//!   write the value to the Default CF at `start_ts` and a lock to the Lock CF. Any
-//!   conflict aborts.
-//! * **Commit**: write the **primary**'s Write record at `commit_ts` and drop its
-//!   lock as a single atomic batch — *this is the transaction's linearization point*.
-//!   Then lazily roll the secondaries forward. A crash after the primary commit but
-//!   before the secondaries are finalized is harmless: a later reader completes them
-//!   via lock resolution (see [`crate::mvcc`]).
+//! * Prewrite every key, primary first: conflict-check, then write the value to the Default CF at
+//!   `start_ts` and a lock to the Lock CF. Any conflict aborts.
+//! * Commit: write the primary's Write record and drop its lock in one atomic batch. This is the
+//!   linearization point. The secondaries are then rolled forward.
 //!
-//! This is the Phase-1 single-node kernel; Phase 5 generalizes it across region
-//! leaders (each mutation becoming a Raft proposal in the key's region).
+//! A crash after the primary commits is harmless: a later reader finishes the secondaries through
+//! lock resolution (see [`crate::mvcc`]).
 
-use crate::batch::WriteBatch;
 use crate::db::Engine;
 use crate::error::{Error, Result};
-use crate::keys::{encode_data_key, encode_write_value, Cf, Value};
+use crate::keys::Value;
 
-/// One key/value mutation within a transaction.
 #[derive(Debug, Clone)]
 pub struct Mutation {
     pub key: Vec<u8>,
@@ -44,7 +38,7 @@ pub struct Transaction<'a> {
 }
 
 impl<'a> Transaction<'a> {
-    /// Begin a transaction at `start_ts`. `mutations[0]` becomes the primary.
+    /// `mutations[0]` becomes the primary. Errors if `mutations` is empty.
     pub fn new(engine: &'a Engine, start_ts: u64, mutations: Vec<Mutation>) -> Result<Transaction<'a>> {
         let Some(first) = mutations.first() else {
             return Err(Error::invalid("transaction needs at least one mutation"));
@@ -60,15 +54,13 @@ impl<'a> Transaction<'a> {
         &self.primary
     }
 
-    /// Phase 1: prewrite all keys (primary first). On the first conflict, rolls back
-    /// this transaction's own partial locks (so they don't block others) and returns
-    /// the error. (A *crash* mid-prewrite instead relies on TTL-based lock resolution.)
+    /// Phase 1: prewrite all keys. On an error, rolls back the locks already taken and returns it.
+    /// After a crash here, the locks are cleared by TTL-based lock resolution instead.
     pub fn prewrite(&self, ttl: u64) -> Result<()> {
         let mut acquired: Vec<Vec<u8>> = Vec::new();
         let mut result = Ok(());
 
-        // Primary first, then the rest, so a reader that finds a secondary lock can
-        // always follow it to a primary that is at least as far along.
+        // Primary first, so a secondary lock always leads to a primary that was already prewritten.
         match self
             .engine
             .prewrite_one(&self.primary, &self.mutations[0].value, &self.primary, self.start_ts, ttl)
@@ -88,8 +80,7 @@ impl<'a> Transaction<'a> {
             }
         }
         if result.is_err() {
-            // Drop our own partial locks (conditionally — never touch a lock that a
-            // concurrent txn may have since taken on the same key).
+            // Conditional rollback, so it never removes a lock another transaction has since taken.
             for k in &acquired {
                 let _ = self.engine.resolve_rollback(k, self.start_ts);
             }
@@ -97,22 +88,20 @@ impl<'a> Transaction<'a> {
         result
     }
 
-    /// Phase 2a: commit the primary — the atomic linearization point.
-    pub fn commit_primary(&self, commit_ts: u64) -> Result<()> {
-        let mut b = WriteBatch::new();
-        b.put(
-            Cf::Write,
-            encode_data_key(&self.primary, commit_ts),
-            encode_write_value(self.start_ts).to_vec(),
-        );
-        b.delete(Cf::Lock, self.primary.clone());
-        self.engine.write(b)?;
-        Ok(())
+    /// Phase 2a: commit the primary. This is the linearization point. Returns the timestamp it
+    /// committed at, which is the earlier one if this is a repeat. Fails with `Conflict` if a
+    /// reader has rolled the transaction back.
+    pub fn commit_primary(&self, commit_ts: u64) -> Result<u64> {
+        if self.engine.resolve_commit(&self.primary, self.start_ts, commit_ts)? {
+            return Ok(commit_ts);
+        }
+        self.engine
+            .find_commit_ts(&self.primary, self.start_ts)?
+            .ok_or_else(|| Error::conflict("the transaction's lock expired and it was rolled back"))
     }
 
-    /// Phase 2b: roll the secondaries forward. Conditional (only acts if the lock is
-    /// still ours), so it is safe against a reader that finalized the same secondary
-    /// first and a third txn that then re-locked the key.
+    /// Phase 2b: roll the secondaries forward. Acts only on locks that are still ours: a reader may
+    /// have finished a secondary already, and another transaction may have re-locked it.
     pub fn finalize_secondaries(&self, commit_ts: u64) -> Result<()> {
         for m in &self.mutations {
             if m.key == self.primary {
@@ -123,9 +112,10 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
-    /// Commit: primary then secondaries.
-    pub fn commit(&self, commit_ts: u64) -> Result<()> {
-        self.commit_primary(commit_ts)?;
-        self.finalize_secondaries(commit_ts)
+    /// Commit every key and return the timestamp, as [`commit_primary`](Self::commit_primary) does.
+    pub fn commit(&self, commit_ts: u64) -> Result<u64> {
+        let commit_ts = self.commit_primary(commit_ts)?;
+        self.finalize_secondaries(commit_ts)?;
+        Ok(commit_ts)
     }
 }

@@ -1,21 +1,17 @@
-//! Low-level encoding helpers shared by the WAL, SSTable, and key codecs.
+//! Encoding helpers shared by the WAL, SSTable and key codecs.
 //!
-//! The most important convention here is **descending timestamp encoding**: a
-//! timestamp `ts` is stored as `u64::MAX - ts` in big-endian byte order. Because
-//! big-endian bytes compare lexicographically the same way the underlying integer
-//! compares, taking the complement makes a *larger* `ts` sort *earlier*. So for a
-//! fixed user key the newest version is the first key in ascending byte order, and
-//! "latest visible at `read_ts`" is a single forward seek to `encode_ts(read_ts)`.
+//! Timestamps are stored descending, as big-endian `u64::MAX - ts`. A larger `ts` then sorts
+//! earlier in byte order, so the newest version visible at `read_ts` is one forward seek to
+//! `encode_ts(read_ts)`.
 
 pub const TS_LEN: usize = 8;
 
-/// Encode a timestamp so newer (larger) timestamps sort first.
+/// Encode a timestamp so newer ones sort first.
 #[inline]
 pub fn encode_ts(ts: u64) -> [u8; TS_LEN] {
     (u64::MAX - ts).to_be_bytes()
 }
 
-/// Inverse of [`encode_ts`].
 #[inline]
 pub fn decode_ts(bytes: &[u8]) -> u64 {
     debug_assert_eq!(bytes.len(), TS_LEN);
@@ -24,15 +20,15 @@ pub fn decode_ts(bytes: &[u8]) -> u64 {
     u64::MAX - u64::from_be_bytes(buf)
 }
 
-/// Append a `u32`-length-prefixed byte slice to `buf`.
+/// Append `[len:u32 BE][bytes]` to `buf`.
 #[inline]
 pub fn put_length_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     buf.extend_from_slice(bytes);
 }
 
-/// Read a `u32`-length-prefixed byte slice starting at `*pos`, advancing `*pos`.
-/// Returns `None` on truncation (used to detect torn WAL/SSTable tails).
+/// Read a length-prefixed slice at `*pos` and advance `*pos`. `None` means truncated input, and
+/// leaves `*pos` unchanged.
 pub fn get_length_prefixed<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     let start = *pos;
     if start + 4 > buf.len() {
@@ -61,7 +57,6 @@ mod tests {
 
     #[test]
     fn newer_ts_sorts_first() {
-        // ts=10 is newer than ts=5, so its encoding must be lexicographically smaller.
         assert!(encode_ts(10) < encode_ts(5));
         assert!(encode_ts(u64::MAX) < encode_ts(0));
     }
@@ -76,14 +71,14 @@ mod tests {
         assert_eq!(get_length_prefixed(&buf, &mut pos), Some(&b"hello"[..]));
         assert_eq!(get_length_prefixed(&buf, &mut pos), Some(&b""[..]));
         assert_eq!(get_length_prefixed(&buf, &mut pos), Some(&b"world!"[..]));
-        assert_eq!(get_length_prefixed(&buf, &mut pos), None); // exhausted
+        assert_eq!(get_length_prefixed(&buf, &mut pos), None);
     }
 
     #[test]
     fn length_prefixed_detects_truncation() {
         let mut buf = Vec::new();
         put_length_prefixed(&mut buf, b"abcdef");
-        buf.truncate(buf.len() - 2); // chop the tail
+        buf.truncate(buf.len() - 2);
         let mut pos = 0;
         assert_eq!(get_length_prefixed(&buf, &mut pos), None);
     }
