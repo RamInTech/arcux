@@ -1,22 +1,14 @@
 //! Raft persistent state, behind a trait.
 //!
-//! The core writes its crash-critical state — `HardState` (term + vote) and the
-//! log — through [`Storage`]. The safety proof requires this to be durable
-//! *before* a node acts on it (vote before replying `RequestVote`, entry before
-//! replying `AppendEntries`), so a real impl `fsync`s in these methods; the core
-//! just calls them in the right order. [`MemStorage`] is the in-memory impl used
-//! by tests and is also what a restart test clones to simulate a reboot.
-//!
-//! The eventual engine-backed impl (`WalStorage`, Phase-4 integration) persists
-//! the log via the Phase-1 WAL subsystem; the trait shape is chosen so that swap
-//! is mechanical.
+//! Raft is safe only if state is durable before the node acts on it: the vote before replying to
+//! `RequestVote`, entries before replying to `AppendEntries`. The core makes these calls in the
+//! right order; a real implementation must `fsync` inside them.
 
 use crate::message::{Entry, HardState};
 
-/// A point-in-time snapshot: the state machine's committed state through
-/// `last_included_index` (opaque `data`, produced/applied by the integration layer), the
-/// group membership as of that index (`conf_state` voters + `learners`, Phase 4b++ rest), and
-/// the log position it covers. Once taken, the log keeps only entries **above** the snapshot.
+/// The state machine's committed state through `last_included_index`, with the membership as of
+/// that index (`conf_state` holds the voters). `data` is opaque to the core. The log keeps only
+/// entries above the snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub last_included_index: u64,
@@ -26,47 +18,51 @@ pub struct Snapshot {
     pub data: Vec<u8>,
 }
 
-/// Durable Raft state. The log is contiguous and starts at [`first_index`](Storage::first_index)
-/// — `1` for an uncompacted log, or `snapshot index + 1` once the log has been **compacted**
-/// (Phase 4b++). Indices are absolute; entries below `first_index` live inside the snapshot.
+/// Durable Raft state. The log is contiguous from [`first_index`](Storage::first_index), and
+/// indices are absolute: compaction does not renumber entries.
 pub trait Storage {
-    /// The last persisted `HardState`. Returned `(0, None)` for a fresh node.
+    /// The last persisted `HardState`; term 0 and no vote for a fresh node.
     fn hard_state(&self) -> HardState;
-    /// Durably record term + vote. Must not return until it is crash-safe.
+    /// Record term and vote. Must be durable before returning.
     fn save_hard_state(&mut self, hs: HardState);
 
     /// Index of the last log entry, or the snapshot index (`0` if neither exists).
     fn last_index(&self) -> u64;
-    /// Term of the entry at `index`. `index == 0` is the sentinel `Some(0)`; the snapshot
-    /// boundary (`index == snapshot.last_included_index`) returns its term; an index compacted
-    /// away (below `first_index`, not the boundary) or past the end returns `None`.
+    /// Term of the entry at `index`. Index 0 returns `Some(0)`, and the snapshot boundary returns
+    /// the snapshot's term. `None` if the index is compacted away or past the end.
     fn term(&self, index: u64) -> Option<u64>;
     /// Entries in the inclusive range `[low, high]`, clamped to what the log still holds.
     fn entries(&self, low: u64, high: u64) -> Vec<Entry>;
 
-    /// Append contiguous entries (each `index` must equal `last_index() + 1` at
-    /// the moment it is pushed). Must be durable before returning.
-    fn append(&mut self, entries: &[Entry]);
-    /// Delete every entry with `index >= from` (used to resolve a log conflict).
+    /// Append contiguous entries, starting at `last_index() + 1`. They need not be durable until
+    /// [`sync`](Storage::sync) returns.
+    fn append_unsynced(&mut self, entries: &[Entry]);
+    /// Make every appended entry durable before returning.
+    fn sync(&mut self);
+    /// Append entries that are durable on return.
+    fn append(&mut self, entries: &[Entry]) {
+        self.append_unsynced(entries);
+        self.sync();
+    }
+    /// Delete every entry with `index >= from`, to resolve a log conflict.
     fn truncate_suffix(&mut self, from: u64);
 
-    // --- snapshots / log compaction (Phase 4b++) ---
+    // --- snapshots / log compaction ---
 
-    /// The stored snapshot (the compaction point + its state), or `None` if uncompacted.
+    /// The stored snapshot, or `None` if never compacted.
     fn snapshot(&self) -> Option<Snapshot>;
-    /// The first index the log could still hold: `snapshot index + 1` (or `1`).
+    /// The first index the log can hold: snapshot index + 1, or 1.
     fn first_index(&self) -> u64;
-    /// Record a snapshot of committed state through `index` (already applied by the caller),
-    /// with the membership (`conf_state` voters + `learners`) as of that index, and discard
-    /// log entries with index `<= index`. Durable before returning.
+    /// Store a snapshot of state the caller has already applied through `index`, with the
+    /// membership as of that index, and discard entries at or below it. Must be durable before
+    /// returning.
     fn compact(&mut self, index: u64, term: u64, conf_state: Vec<u64>, learners: Vec<u64>, data: Vec<u8>);
-    /// Install a snapshot received from the leader: adopt its meta + data and drop the log
-    /// (its entries are superseded). Durable before returning.
+    /// Adopt a snapshot received from the leader and drop the whole log. Must be durable before
+    /// returning.
     fn apply_snapshot(&mut self, snap: Snapshot);
 }
 
-/// In-memory [`Storage`]. `Clone` so tests can snapshot a node's durable state
-/// and rebuild a fresh node from it — i.e. simulate a process restart.
+/// In-memory [`Storage`] for tests. Cloning it and building a new node simulates a restart.
 #[derive(Clone, Debug, Default)]
 pub struct MemStorage {
     hard: HardState,
@@ -80,7 +76,7 @@ impl MemStorage {
         Self::default()
     }
 
-    /// The snapshot's `last_included_index` (0 when uncompacted) — the log's index offset.
+    /// The snapshot's `last_included_index`, or 0 if never compacted.
     fn base(&self) -> u64 {
         self.snap.as_ref().map(|s| s.last_included_index).unwrap_or(0)
     }
@@ -127,7 +123,7 @@ impl Storage for MemStorage {
         self.log[lo..hi].to_vec()
     }
 
-    fn append(&mut self, entries: &[Entry]) {
+    fn append_unsynced(&mut self, entries: &[Entry]) {
         for e in entries {
             debug_assert_eq!(
                 e.index,
@@ -137,6 +133,8 @@ impl Storage for MemStorage {
             self.log.push(e.clone());
         }
     }
+
+    fn sync(&mut self) {}
 
     fn truncate_suffix(&mut self, from: u64) {
         let base = self.base();
@@ -158,7 +156,7 @@ impl Storage for MemStorage {
     fn compact(&mut self, index: u64, term: u64, conf_state: Vec<u64>, learners: Vec<u64>, data: Vec<u8>) {
         let base = self.base();
         if index <= base {
-            return; // already compacted at or past this point
+            return; // already compacted this far
         }
         let drop = ((index - base) as usize).min(self.log.len());
         self.log.drain(0..drop);
@@ -199,19 +197,16 @@ mod tests {
 
         s.compact(3, 1, vec![1, 2, 3], vec![9], b"snap@3".to_vec());
 
-        // Boundary + offsets.
         assert_eq!(s.first_index(), 4);
         assert_eq!(s.last_index(), 5);
-        assert_eq!(s.term(3), Some(1)); // snapshot boundary returns its term
+        assert_eq!(s.term(3), Some(1)); // snapshot boundary
         assert_eq!(s.term(2), None); // compacted away
-        assert_eq!(s.term(4), Some(1)); // still in the log
-        assert_eq!(s.term(0), Some(0)); // sentinel
+        assert_eq!(s.term(4), Some(1));
+        assert_eq!(s.term(0), Some(0));
 
-        // Entries below first_index are gone; the tail survives with absolute indices.
         assert_eq!(s.entries(1, 5), vec![ent(1, 4), ent(1, 5)]);
         assert_eq!(s.entries(4, 5), vec![ent(1, 4), ent(1, 5)]);
 
-        // Snapshot is retrievable.
         let snap = s.snapshot().unwrap();
         assert_eq!(snap.last_included_index, 3);
         assert_eq!(snap.last_included_term, 1);
@@ -225,12 +220,12 @@ mod tests {
         let mut s = seed(5);
         s.compact(5, 1, vec![], vec![], b"snap@5".to_vec());
         assert_eq!(s.first_index(), 6);
-        assert_eq!(s.last_index(), 5); // no entries above the snapshot yet
+        assert_eq!(s.last_index(), 5);
 
         s.append(&[ent(2, 6), ent(2, 7)]);
         assert_eq!(s.last_index(), 7);
         assert_eq!(s.term(6), Some(2));
-        assert_eq!(s.term(5), Some(1)); // boundary term from the snapshot
+        assert_eq!(s.term(5), Some(1));
         assert_eq!(s.entries(6, 7), vec![ent(2, 6), ent(2, 7)]);
     }
 
@@ -238,7 +233,7 @@ mod tests {
     fn compact_is_idempotent_and_ignores_stale_index() {
         let mut s = seed(5);
         s.compact(3, 1, vec![], vec![], b"a".to_vec());
-        s.compact(2, 1, vec![], vec![], b"stale".to_vec()); // below current snapshot: ignored
+        s.compact(2, 1, vec![], vec![], b"stale".to_vec()); // below the current snapshot: ignored
         assert_eq!(s.first_index(), 4);
         assert_eq!(s.snapshot().unwrap().data, b"a");
     }
@@ -247,13 +242,12 @@ mod tests {
     fn truncate_suffix_after_compaction() {
         let mut s = seed(6);
         s.compact(3, 1, vec![], vec![], b"snap".to_vec());
-        s.truncate_suffix(5); // drop indices >= 5
+        s.truncate_suffix(5);
         assert_eq!(s.last_index(), 4);
         assert_eq!(s.entries(4, 6), vec![ent(1, 4)]);
 
-        // Truncating into the snapshot clears the whole tail.
         s.truncate_suffix(4);
-        assert_eq!(s.last_index(), 3); // back to the snapshot boundary
+        assert_eq!(s.last_index(), 3);
         assert!(s.entries(4, 6).is_empty());
     }
 
@@ -270,10 +264,9 @@ mod tests {
         assert_eq!(s.first_index(), 11);
         assert_eq!(s.last_index(), 10);
         assert_eq!(s.term(10), Some(4));
-        assert_eq!(s.term(5), None); // old log entries are gone
+        assert_eq!(s.term(5), None);
         assert!(s.entries(1, 10).is_empty());
 
-        // Replication resumes above the installed snapshot.
         s.append(&[ent(4, 11)]);
         assert_eq!(s.last_index(), 11);
         assert_eq!(s.entries(11, 11), vec![ent(4, 11)]);

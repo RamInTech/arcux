@@ -1,19 +1,10 @@
-//! The Raft state machine — a faithful implementation of Figure 2 of the
-//! Raft paper (Ongaro & Ousterhout), built as a pure, I/O-free core.
+//! The Raft state machine (Figure 2 of the Raft paper), with no I/O, clock or threads.
 //!
-//! Driving it is three calls:
-//! - [`RaftNode::tick`] advances the logical clock (election + heartbeat timers);
-//! - [`RaftNode::step`] feeds in one inbound [`Message`];
-//! - [`RaftNode::propose`] (leader only) appends a client command.
+//! The caller drives it with [`RaftNode::tick`], [`RaftNode::step`] and [`RaftNode::propose`].
+//! After each call it drains [`RaftNode::take_messages`] and [`RaftNode::take_committed`].
 //!
-//! Each may produce outbound messages and newly-committed entries, drained with
-//! [`RaftNode::take_messages`] and [`RaftNode::take_committed`]. There is no
-//! clock, no socket and no thread inside — time is whatever the caller ticks and
-//! delivery is whatever the caller routes, which is exactly what makes the
-//! deterministic cluster test possible.
-//!
-//! Persistence ordering follows the safety proof: term/vote and log entries are
-//! written through [`Storage`] *before* the corresponding reply is emitted.
+//! Term, vote and log entries are written through [`Storage`] before the reply that depends on them
+//! is queued.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,28 +21,26 @@ pub enum Role {
 /// Static configuration for one Raft peer.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// This node's id.
     pub id: u64,
-    /// All voting members of the group, *including* `id`.
+    /// All voting members of the group, including `id`.
     pub voters: Vec<u64>,
-    /// Base election timeout, in ticks. The effective timeout is randomized in
-    /// `[election_timeout, 2 * election_timeout)` to break up split votes.
+    /// Base election timeout, in ticks. To avoid split votes, each wait is randomized in
+    /// `[election_timeout, 2 * election_timeout)`.
     pub election_timeout: u32,
-    /// Heartbeat period, in ticks. Must be `< election_timeout` so a live leader
-    /// keeps followers from timing out.
+    /// Heartbeat period, in ticks. Must be less than `election_timeout`, or followers time out
+    /// under a live leader.
     pub heartbeat_timeout: u32,
-    /// Seed for the per-node election-timeout randomization (kept explicit so
-    /// tests are fully deterministic).
+    /// Seed for the randomized election timeout. Explicit so tests are deterministic.
     pub seed: u64,
-    /// **CheckQuorum**: a leader that has not heard from a majority of voters within one
-    /// election timeout steps down. Without it, a leader cut off from the others keeps believing
-    /// it leads — accepting writes it can never commit, and parking its callers forever.
+    /// CheckQuorum: once per election timeout, a leader that heard from less than a majority of
+    /// voters since the last check steps down. Otherwise a cut-off leader would keep accepting
+    /// writes it can never commit.
     pub check_quorum: bool,
 }
 
 impl Config {
-    /// A config with sensible defaults (election 10 ticks, heartbeat 1 tick) and
-    /// a per-id seed so distinct nodes randomize to distinct timeouts.
+    /// Default timeouts (election 10 ticks, heartbeat 1) and a per-id seed, so nodes time out at
+    /// different moments.
     pub fn new(id: u64, voters: Vec<u64>) -> Self {
         Self {
             id,
@@ -66,43 +55,40 @@ impl Config {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProposeError {
-    /// Only the leader may append commands; the caller should redirect to
-    /// [`RaftNode::leader_id`].
+    /// Only the leader accepts this; redirect to [`RaftNode::leader_id`].
     NotLeader,
-    /// A membership change is already in flight (uncommitted). Raft allows only **one**
-    /// config change at a time; retry after the pending one commits.
+    /// A membership change is still uncommitted, and Raft allows one at a time. Retry once it
+    /// commits.
     ConfChangeInProgress,
-    /// A leader may not remove itself. Transfer leadership
-    /// ([`RaftNode::transfer_leadership`]), then remove the old leader from the new one.
+    /// This leader has not committed an entry of its own term yet. Retry shortly.
+    NotReady,
+    /// A leader may not remove itself. Call [`RaftNode::transfer_leadership`] first, then remove it
+    /// from the new leader.
     CannotRemoveLeader,
-    /// A leadership transfer is in flight: the leader stops taking new proposals so the
-    /// target can fully catch up. Transient — retry shortly (the transfer either completes
-    /// or times out after one election timeout).
+    /// A leadership transfer is in flight, so proposals are paused while the target catches up.
+    /// Retry shortly: it completes or expires within one election timeout.
     TransferInProgress,
-    /// The transfer target is not a voting member of the group (a learner or a stranger
-    /// cannot be handed leadership).
+    /// The transfer target is this node, a learner or not a member.
     NotAVoter,
 }
 
 pub struct RaftNode<S: Storage> {
     id: u64,
-    /// The active voter set, **derived** from `bootstrap_conf` (or the snapshot's `conf_state`)
-    /// folded with every [`EntryType::ConfChange`] entry in the live log — so a membership
-    /// change takes effect the instant its entry is in the log (Raft dissertation §4.1), and
-    /// truncating that entry reverts it. Recomputed on any log mutation via `recompute_conf`.
+    /// The active voters, derived from the base config plus every [`EntryType::ConfChange`] entry
+    /// in the log. A change takes effect as soon as its entry is appended (dissertation §4.1), and
+    /// truncating the entry reverts it. `recompute_conf` must run after any log mutation.
     voters: Vec<u64>,
-    /// Non-voting **learners** (Phase 4b++ rest), derived alongside `voters`: replicated to
-    /// like followers, but never counted toward the commit majority, never solicited for
-    /// votes, and never campaigning. The catch-up stage of auto re-replication.
+    /// Non-voting members, derived with `voters`. They are replicated to, but never counted, asked
+    /// for votes or allowed to campaign.
     learners: Vec<u64>,
-    /// The initial membership (from [`Config`]) — the base for `voters` when the log holds no
-    /// snapshot. Never changes.
+    /// The log index that set the current membership; 0 for the initial one.
+    conf_index: u64,
+    /// The initial membership from [`Config`], used as the base while there is no snapshot.
     bootstrap_conf: Vec<u64>,
     storage: S,
     role: Role,
 
-    // Persistent state (mirrored from `storage`'s HardState; written through on
-    // every change before the node acts on it).
+    // Persistent state, mirrored from `storage`. Written through before the node acts on a change.
     current_term: u64,
     voted_for: Option<u64>,
 
@@ -113,6 +99,8 @@ pub struct RaftNode<S: Storage> {
 
     // Volatile state, candidate.
     votes: BTreeSet<u64>,
+    /// Nodes that would vote for this one, from its last pre-vote round.
+    pre_votes: BTreeSet<u64>,
 
     // Volatile state, leader.
     next_index: BTreeMap<u64, u64>,
@@ -126,57 +114,62 @@ pub struct RaftNode<S: Storage> {
     heartbeat_timeout: u32,
     rng: u64,
 
-    // Leadership transfer in flight (leader only): the target we will hand off to once its
-    // log is fully caught up, and how many ticks the transfer has been pending (it expires
-    // after one election timeout so a dead target can't wedge the leader).
+    // Leadership transfer in flight (leader only): the target and the ticks it has been pending. It
+    // expires after one election timeout so a dead target cannot block proposals.
     transfer_target: Option<u64>,
     transfer_elapsed: u32,
 
-    // CheckQuorum (leader only): voters heard from in this term since the last check, and ticks
-    // since that check.
+    // CheckQuorum (leader only): voters heard from since the last check, and ticks since then.
     check_quorum: bool,
     recent_active: BTreeSet<u64>,
     quorum_elapsed: u32,
 
-    // ReadIndex (leader only). Each read registered bumps `read_round`, and every AppendEntries
-    // carries the current round; `acked_round[v]` is the highest round voter `v` has answered in
-    // this term. A read is confirmed by a majority of acks of its round or later — never by an
-    // ack of a heartbeat sent before it arrived.
+    // ReadIndex (leader only). Each read bumps `read_round`, which every AppendEntries carries.
+    // `acked_round[v]` is the highest round `v` has answered this term. A read needs a majority of
+    // acks of its round or later.
     read_round: u64,
     acked_round: BTreeMap<u64, u64>,
-    /// `(ctx, round)`, oldest first — rounds only grow, so confirmation is in order.
+    /// Ticks since each peer last answered (leader only).
+    silence: BTreeMap<u64, u32>,
+    /// Ticks since a snapshot was sent to each peer that has not answered it (leader only).
+    snapshot_sent: BTreeMap<u64, u32>,
+    /// `(ctx, round)`, oldest first. Rounds only grow, so reads confirm in order.
     pending_reads: Vec<(u64, u64)>,
     /// Confirmed `(ctx, read_index)`, drained by `take_read_states`.
     ready_reads: Vec<(u64, u64)>,
 
-    // Outbox, drained by `take_messages`.
     messages: Vec<Message>,
 
-    // A snapshot just installed from the leader, awaiting `take_snapshot` so the caller can
-    // load it into the state machine (drained like `take_committed`).
+    /// The log holds entries of ours that are sent but not yet durable, so not yet counted.
+    unsynced: bool,
+
+    // A snapshot just installed from the leader, drained by `take_snapshot`.
     pending_snapshot: Option<(u64, Vec<u8>)>,
 }
 
 impl<S: Storage> RaftNode<S> {
-    /// Construct a node, recovering persistent state from `storage`. A restarted
-    /// node always comes back as a `Follower` (role is volatile) but with its
-    /// term, vote and log intact — so it never double-votes within a term.
+    /// Build a node from its persisted state. It always starts as a `Follower`, but keeps its term,
+    /// vote and log, so it never votes twice in a term.
     pub fn new(cfg: Config, storage: S) -> Self {
         let hs = storage.hard_state();
         let bootstrap_conf = cfg.voters.clone();
+        // Everything in the snapshot is committed, and the caller loads it before starting.
+        let base = storage.first_index() - 1;
         let mut node = Self {
             id: cfg.id,
             voters: cfg.voters,
             learners: Vec::new(),
+            conf_index: 0,
             bootstrap_conf,
             storage,
             role: Role::Follower,
             current_term: hs.current_term,
             voted_for: hs.voted_for,
-            commit_index: 0,
-            last_applied: 0,
+            commit_index: base,
+            last_applied: base,
             leader_id: None,
             votes: BTreeSet::new(),
+            pre_votes: BTreeSet::new(),
             next_index: BTreeMap::new(),
             match_index: BTreeMap::new(),
             election_elapsed: 0,
@@ -192,19 +185,21 @@ impl<S: Storage> RaftNode<S> {
             quorum_elapsed: 0,
             read_round: 0,
             acked_round: BTreeMap::new(),
+            silence: BTreeMap::new(),
+            snapshot_sent: BTreeMap::new(),
             pending_reads: Vec::new(),
             ready_reads: Vec::new(),
             messages: Vec::new(),
+            unsynced: false,
             pending_snapshot: None,
         };
         node.reset_election_timer();
-        // Recover the membership from durable state (a restart may have config changes in its
-        // log or a snapshot with a `conf_state` that supersede the bootstrap config).
+        // The log or snapshot may hold a newer membership than the bootstrap config.
         node.recompute_conf();
         node
     }
 
-    // ---- inspection (read-only accessors; some exist for tests) ----------
+    // ---- inspection ------------------------------------------------------
 
     pub fn id(&self) -> u64 {
         self.id
@@ -221,8 +216,8 @@ impl<S: Storage> RaftNode<S> {
     pub fn voted_for(&self) -> Option<u64> {
         self.voted_for
     }
-    /// The nodes (including self) that have granted this candidate a vote this term — the tally
-    /// that drives election victory. Only meaningful while [`Role::Candidate`].
+    /// Nodes that voted for this candidate, including itself. Meaningful only while
+    /// [`Role::Candidate`].
     pub fn votes(&self) -> Vec<u64> {
         self.votes.iter().copied().collect()
     }
@@ -235,26 +230,29 @@ impl<S: Storage> RaftNode<S> {
     pub fn last_log_index(&self) -> u64 {
         self.storage.last_index()
     }
-    /// The lowest index the log still holds — `snapshot index + 1` after compaction, else `1`.
-    /// The driver uses `last_applied - first_index` as its log-length compaction trigger.
+    /// The lowest index the log can still hold: snapshot index + 1, or 1. Drivers use it to decide
+    /// when to compact.
     pub fn first_index(&self) -> u64 {
         self.storage.first_index()
     }
     pub fn leader_id(&self) -> Option<u64> {
         self.leader_id
     }
-    /// The current voting members, derived from the log (Phase 4b++ rest). Used by the driver
-    /// to learn a group's replica set after a membership change, and by tests.
+    /// The current voters, derived from the log.
     pub fn voters(&self) -> &[u64] {
         &self.voters
     }
-    /// The current non-voting learners, derived from the log alongside [`voters`](Self::voters).
+    /// The current learners, derived from the log.
     pub fn learners(&self) -> &[u64] {
         &self.learners
     }
-    /// A peer's replication progress as this leader sees it: `(match_index, last_log_index)`.
-    /// `match == last` ⇒ the peer holds the leader's entire log — the promotion gate for a
-    /// catching-up learner. `None` when not the leader or the peer is untracked.
+    /// Whether the current membership is committed, so no later leader can undo it.
+    pub fn conf_committed(&self) -> bool {
+        self.conf_index <= self.commit_index
+    }
+    /// A peer's `(match_index, last_log_index)` as this leader sees it. When they are equal the
+    /// peer holds the whole log, so a learner is ready to promote. `None` if not leader or the peer
+    /// is untracked.
     pub fn progress(&self, peer: u64) -> Option<(u64, u64)> {
         if self.role != Role::Leader {
             return None;
@@ -264,7 +262,7 @@ impl<S: Storage> RaftNode<S> {
     pub fn storage(&self) -> &S {
         &self.storage
     }
-    /// The full log, for assertions in tests.
+    /// The whole live log, for tests.
     pub fn log_entries(&self) -> Vec<Entry> {
         self.storage.entries(1, self.storage.last_index())
     }
@@ -273,10 +271,11 @@ impl<S: Storage> RaftNode<S> {
 
     /// Advance the logical clock by one tick.
     pub fn tick(&mut self) {
+        self.sync();
         match self.role {
             Role::Leader => {
-                // A pending leadership transfer expires after one election timeout — a dead
-                // or unreachable target must not wedge the leader's proposal path forever.
+                // Expire a transfer after one election timeout, so a dead target cannot block
+                // proposals.
                 if self.transfer_target.is_some() {
                     self.transfer_elapsed += 1;
                     if self.transfer_elapsed >= self.election_timeout {
@@ -284,15 +283,17 @@ impl<S: Storage> RaftNode<S> {
                         self.transfer_elapsed = 0;
                     }
                 }
+                for p in self.replication_peers() {
+                    *self.silence.entry(p).or_insert(0) += 1;
+                }
+                self.snapshot_sent.values_mut().for_each(|ticks| *ticks += 1);
                 self.heartbeat_elapsed += 1;
                 if self.heartbeat_elapsed >= self.heartbeat_timeout {
                     self.heartbeat_elapsed = 0;
                     self.broadcast_append();
                 }
-                // CheckQuorum, once per election timeout: a leader that heard from fewer than a
-                // majority of voters in that window may already have been replaced on the other
-                // side of a partition. It steps down rather than keep taking writes it can never
-                // commit and serving reads that may be stale.
+                // CheckQuorum: without a majority, another leader may already exist across a
+                // partition. Step down rather than take writes that cannot commit.
                 self.quorum_elapsed += 1;
                 if self.quorum_elapsed >= self.election_timeout {
                     self.quorum_elapsed = 0;
@@ -310,65 +311,86 @@ impl<S: Storage> RaftNode<S> {
             }
             Role::Follower | Role::Candidate => {
                 self.election_elapsed += 1;
-                // A node not in the current voter set (a removed member, or a newly-added one
-                // still catching up) must never campaign — it would only disrupt the cluster.
+                // A non-voter (removed, or still catching up) must never campaign: it would only
+                // disrupt the group.
                 if self.election_elapsed >= self.randomized_election_timeout && self.is_voter() {
-                    self.start_election();
+                    self.start_pre_vote();
                 }
             }
         }
     }
 
-    /// Append a client command (leader only). Returns the assigned log index.
+    /// Append a client command (leader only) and return its log index. It is durable here but not
+    /// committed yet.
     pub fn propose(&mut self, data: Vec<u8>) -> Result<u64, ProposeError> {
-        if self.role != Role::Leader {
-            return Err(ProposeError::NotLeader);
-        }
-        // While handing off leadership, stop taking new writes: the target's "caught up"
-        // check must be against a log that stops moving (dissertation §3.10).
-        if self.transfer_target.is_some() {
-            return Err(ProposeError::TransferInProgress);
-        }
-        let index = self.storage.last_index() + 1;
-        let entry = Entry::normal(self.current_term, index, data);
-        self.storage.append(&[entry]);
-        self.match_index.insert(self.id, index);
-        self.next_index.insert(self.id, index + 1);
-        // A single-node group commits immediately; otherwise this is a no-op
-        // until followers ack.
-        self.maybe_advance_commit();
-        self.broadcast_append();
+        let index = self.propose_batch(vec![data])?;
+        self.sync();
         Ok(index)
     }
 
-    /// Register a linearizable read (leader only) under the caller's `ctx`. It is confirmed —
-    /// surfaced by [`take_read_states`](Self::take_read_states) with the index the caller must
-    /// have applied before answering — once a majority of voters has acknowledged a heartbeat
-    /// sent **after** this call, proving this node was still leader when the read arrived.
+    /// Append commands (leader only) and return the first one's log index. They share one fsync,
+    /// which happens in [`sync`](Self::sync): send this node's messages first and the followers
+    /// write to disk at the same time as the leader (dissertation §10.2.1).
+    pub fn propose_batch(&mut self, commands: Vec<Vec<u8>>) -> Result<u64, ProposeError> {
+        if self.role != Role::Leader {
+            return Err(ProposeError::NotLeader);
+        }
+        // The transfer target must catch up with a log that has stopped growing (dissertation
+        // §3.10).
+        if self.transfer_target.is_some() {
+            return Err(ProposeError::TransferInProgress);
+        }
+        let first = self.storage.last_index() + 1;
+        let entries: Vec<Entry> = (first..)
+            .zip(commands)
+            .map(|(index, data)| Entry::normal(self.current_term, index, data))
+            .collect();
+        self.storage.append_unsynced(&entries);
+        self.unsynced = true;
+        self.replicate();
+        Ok(first)
+    }
+
+    /// Make proposed entries durable, and only then count this leader's own copy towards a majority.
+    /// Every `tick` and `step` starts with this, so the node never acts on an entry it could lose.
+    pub fn sync(&mut self) {
+        if !std::mem::take(&mut self.unsynced) {
+            return;
+        }
+        self.storage.sync();
+        let last = self.storage.last_index();
+        self.match_index.insert(self.id, last);
+        self.next_index.insert(self.id, last + 1);
+        // Commits at once in a single-voter group; otherwise waits for acks.
+        self.maybe_advance_commit();
+    }
+
+    /// Register a linearizable read (leader only) under the caller's `ctx`.
+    /// [`take_read_states`](Self::take_read_states) returns it once a majority has acked a
+    /// heartbeat sent after this call, which proves this node still led when the read arrived.
     ///
-    /// Serving a read from local state without that proof is how a leader cut off from the
-    /// cluster answered with a value the rest had already overwritten.
+    /// Without that proof, a cut-off leader could return a value the rest have already overwritten.
     pub fn read_index(&mut self, ctx: u64) -> Result<(), ProposeError> {
         if self.role != Role::Leader {
             return Err(ProposeError::NotLeader);
         }
         self.read_round += 1;
         self.pending_reads.push((ctx, self.read_round));
-        self.broadcast_append(); // carries the new round; no need to wait for the next tick
+        self.replicate(); // carries the new round without waiting for a tick
         self.advance_reads(); // a single-voter group confirms here
         Ok(())
     }
 
-    /// Take the reads confirmed since the last call: `(ctx, read_index)`. The caller answers each
-    /// once it has applied through `read_index`. Reads still pending when this node loses
-    /// leadership are dropped; the caller fails any it is still holding.
+    /// Take the reads confirmed since the last call, as `(ctx, read_index)`. Answer each only after
+    /// applying through `read_index`. Losing leadership drops pending reads, so the caller must
+    /// fail any it still holds.
     pub fn take_read_states(&mut self) -> Vec<(u64, u64)> {
         std::mem::take(&mut self.ready_reads)
     }
 
-    /// Confirm every pending read whose round a majority has acknowledged — but only once this
-    /// leader has committed an entry of its own term. Before that its `commit_index` may lag the
-    /// previous leader's, and a read at it could miss a write already acknowledged.
+    /// Confirm pending reads whose round a majority has acked. This waits until the leader has
+    /// committed an entry of its own term: before that its `commit_index` may trail the previous
+    /// leader's, and a read could miss an acknowledged write.
     fn advance_reads(&mut self) {
         if self.role != Role::Leader
             || self.pending_reads.is_empty()
@@ -385,7 +407,7 @@ impl<S: Storage> RaftNode<S> {
                 .filter(|v| **v == self.id || self.acked_round.get(v).is_some_and(|r| *r >= round))
                 .count();
             if acks < majority {
-                break; // rounds only grow: if this one isn't confirmed, no later one is
+                break; // rounds only grow, so no later read is confirmed either
             }
             self.ready_reads.push((ctx, self.commit_index));
             confirmed += 1;
@@ -393,12 +415,14 @@ impl<S: Storage> RaftNode<S> {
         self.pending_reads.drain(..confirmed);
     }
 
-    /// Append a single-server membership change (leader only). `AddLearner` starts
-    /// replicating to a **non-voting** replica (no quorum impact — the safe first step of
-    /// re-replication); `AddNode` adds a voter, or **promotes** a caught-up learner;
-    /// `RemoveNode` drops a member (voter or learner) and shrinks the quorum. The change
-    /// takes effect on **append** (so the membership updates now) and commits under the new
-    /// majority. Returns the entry's log index.
+    /// Append a membership change (leader only) and return its log index. It takes effect on append
+    /// and commits under the new majority.
+    ///
+    /// To add a replica safely, use `AddLearner` first (no quorum impact), then `AddNode` to
+    /// promote it once it has caught up.
+    ///
+    /// The leader must first commit an entry of its own term. Otherwise a change an earlier leader
+    /// left uncommitted could come back later, and two majorities would not overlap.
     pub fn propose_conf_change(&mut self, cc: ConfChange) -> Result<u64, ProposeError> {
         if self.role != Role::Leader {
             return Err(ProposeError::NotLeader);
@@ -406,16 +430,17 @@ impl<S: Storage> RaftNode<S> {
         if self.transfer_target.is_some() {
             return Err(ProposeError::TransferInProgress);
         }
-        // Raft permits only one in-flight change; the previous must commit first.
-        if self.has_pending_conf_change() {
+        if !self.conf_committed() {
             return Err(ProposeError::ConfChangeInProgress);
+        }
+        if self.storage.term(self.commit_index) != Some(self.current_term) {
+            return Err(ProposeError::NotReady);
         }
         if matches!(cc, ConfChange::RemoveNode(id) if id == self.id) {
             return Err(ProposeError::CannotRemoveLeader);
         }
 
-        // Record the *resulting* membership in the entry (not just the delta) so any replica
-        // can adopt it directly.
+        // Record the full resulting membership so any replica can adopt it directly.
         let (mut new_voters, mut new_learners) = (self.voters.clone(), self.learners.clone());
         apply_conf_change(&mut new_voters, &mut new_learners, cc);
         new_voters.sort_unstable();
@@ -433,11 +458,10 @@ impl<S: Storage> RaftNode<S> {
         self.storage.append(&[entry]);
         self.match_index.insert(self.id, index);
         self.next_index.insert(self.id, index + 1);
-        // Membership is effective on append — refresh the member sets before we count acks.
+        // Effective on append: refresh the members before counting acks.
         self.recompute_conf();
-        // A freshly-added replica starts with an empty log: replicate from the beginning
-        // (`send_append` sends a snapshot instead if the leader has already compacted). A
-        // *promoted* learner keeps the progress it already earned — don't reset it.
+        // Replicate to a new member from index 1; `send_append` sends a snapshot if that is
+        // compacted. A promoted learner keeps the progress it already has.
         if let ConfChange::AddNode(id) | ConfChange::AddLearner(id) = cc {
             self.next_index.entry(id).or_insert(1);
             self.match_index.entry(id).or_insert(0);
@@ -447,11 +471,9 @@ impl<S: Storage> RaftNode<S> {
         Ok(index)
     }
 
-    /// Begin transferring leadership to `target` (leader only, dissertation §3.10). The
-    /// leader stops accepting proposals, brings the target fully up to date, then tells it
-    /// to campaign immediately (`TimeoutNow`) — it wins because its log is complete. If the
-    /// target is already caught up the handoff fires at once; otherwise it fires from the
-    /// append path, and expires after one election timeout if the target never catches up.
+    /// Start handing leadership to `target` (leader only, dissertation §3.10). Proposals pause
+    /// until the target has the whole log, then `TimeoutNow` tells it to campaign at once. The
+    /// transfer expires after one election timeout if the target never catches up.
     pub fn transfer_leadership(&mut self, target: u64) -> Result<(), ProposeError> {
         if self.role != Role::Leader {
             return Err(ProposeError::NotLeader);
@@ -464,13 +486,12 @@ impl<S: Storage> RaftNode<S> {
         if self.progress(target).is_some_and(|(m, last)| m >= last) {
             self.fire_timeout_now(target);
         } else {
-            self.send_append(target); // hurry the target along
+            self.send_append(target);
         }
         Ok(())
     }
 
-    /// Send `TimeoutNow` to a fully-caught-up transfer target and consider the handoff done
-    /// (the target's election will depose us via the higher term).
+    /// Tell a caught-up target to campaign, and end the transfer. Its higher term will depose us.
     fn fire_timeout_now(&mut self, target: u64) {
         let term = self.current_term;
         self.send(target, term, MessageBody::TimeoutNow);
@@ -478,10 +499,19 @@ impl<S: Storage> RaftNode<S> {
         self.transfer_elapsed = 0;
     }
 
-    /// Process one inbound message.
     pub fn step(&mut self, msg: Message) {
-        // Uniform term rule (Figure 2 §5.1): a message from a newer term means
-        // we are stale — adopt the term and revert to follower before handling.
+        self.sync();
+        // A pre-vote names the term it would campaign in. It must not change ours.
+        match msg.body {
+            MessageBody::RequestVote { last_log_index, last_log_term, pre: true } => {
+                return self.handle_pre_vote(msg.from, msg.term, last_log_index, last_log_term);
+            }
+            MessageBody::RequestVoteResp { granted: true, pre: true } => {
+                return self.handle_pre_vote_granted(msg.from, msg.term);
+            }
+            _ => {}
+        }
+        // A higher term means we are stale: adopt it and become a follower first (§5.1).
         if msg.term > self.current_term {
             let leader = match msg.body {
                 MessageBody::AppendEntries { .. } | MessageBody::InstallSnapshot { .. } => {
@@ -490,14 +520,19 @@ impl<S: Storage> RaftNode<S> {
                 _ => None,
             };
             self.become_follower(msg.term, leader);
+            // A vote request saves the term together with the vote: each save costs an fsync.
+            if !matches!(msg.body, MessageBody::RequestVote { .. }) {
+                self.persist_hard_state();
+            }
         }
 
         match msg.body {
             MessageBody::RequestVote {
                 last_log_index,
                 last_log_term,
+                ..
             } => self.handle_request_vote(msg.from, msg.term, last_log_index, last_log_term),
-            MessageBody::RequestVoteResp { granted } => {
+            MessageBody::RequestVoteResp { granted, .. } => {
                 self.handle_request_vote_resp(msg.from, msg.term, granted)
             }
             MessageBody::AppendEntries {
@@ -544,13 +579,12 @@ impl<S: Storage> RaftNode<S> {
 
     // ---- driver outputs --------------------------------------------------
 
-    /// Take the queued outbound messages.
     pub fn take_messages(&mut self) -> Vec<Message> {
         std::mem::take(&mut self.messages)
     }
 
-    /// Take entries that have become committed since the last call, advancing
-    /// `last_applied`. The caller must apply them to the state machine in order.
+    /// Take the entries committed since the last call and advance `last_applied`. The caller must
+    /// apply them in order.
     pub fn take_committed(&mut self) -> Vec<Entry> {
         if self.commit_index <= self.last_applied {
             return Vec::new();
@@ -560,16 +594,16 @@ impl<S: Storage> RaftNode<S> {
         entries
     }
 
-    /// Take a just-installed snapshot `(last_included_index, data)`, if one arrived from the
-    /// leader since the last call. The caller **loads it into the state machine** (replacing
-    /// state through that index) — drain this *before* [`take_committed`](Self::take_committed).
+    /// Take a snapshot just installed from the leader, as `(last_included_index, data)`. The caller
+    /// replaces its state machine with it. Drain this before
+    /// [`take_committed`](Self::take_committed), whose entries build on it.
     pub fn take_snapshot(&mut self) -> Option<(u64, Vec<u8>)> {
         self.pending_snapshot.take()
     }
 
-    /// Compact the log: record a snapshot of state through `index` (which the caller has
-    /// already captured + applied) and discard entries at or below it. `index` must be
-    /// `<= last_applied`. A no-op if already compacted past `index`.
+    /// Snapshot state through `index` and discard the log at or below it. `data` is the state the
+    /// caller captured at `index`. A no-op if `index` is already compacted or is above
+    /// `last_applied`.
     pub fn compact(&mut self, index: u64, data: Vec<u8>) {
         if index <= self.storage.snapshot().map(|s| s.last_included_index).unwrap_or(0)
             || index > self.last_applied
@@ -577,18 +611,36 @@ impl<S: Storage> RaftNode<S> {
             return;
         }
         let term = self.storage.term(index).expect("compact index must be in the log");
-        let (conf_state, learners) = self.conf_at(index);
+        let (conf_state, learners, _) = self.conf_at(index);
         self.storage.compact(index, term, conf_state, learners, data);
     }
 
-    /// Whether there is outbound work or newly-committed / snapshot state to drain.
-    pub fn has_ready(&self) -> bool {
-        !self.messages.is_empty()
-            || self.commit_index > self.last_applied
-            || self.pending_snapshot.is_some()
+    // ---- role transitions ------------------------------------------------
+
+    /// Whether this node leads, or heard from its leader within the shortest election timeout. Only
+    /// meaningful with CheckQuorum: a leader that lost its majority must step down by itself.
+    fn has_live_leader(&self) -> bool {
+        self.check_quorum
+            && (self.role == Role::Leader
+                || (self.leader_id.is_some() && self.election_elapsed < self.election_timeout))
     }
 
-    // ---- role transitions ------------------------------------------------
+    /// Ask whether an election could be won, before starting one (dissertation §9.6).
+    ///
+    /// Starting an election raises the term, which deposes the current leader even if the election
+    /// fails. A node that was removed, cut off or slow would do that again and again, while the
+    /// others still hear their leader and answer no here.
+    fn start_pre_vote(&mut self) {
+        self.role = Role::Follower;
+        self.leader_id = None;
+        self.reset_election_timer();
+        self.pre_votes = BTreeSet::from([self.id]);
+        if self.pre_votes.len() >= self.majority() {
+            self.start_election();
+            return;
+        }
+        self.request_votes(self.current_term + 1, true);
+    }
 
     fn start_election(&mut self) {
         self.role = Role::Candidate;
@@ -601,23 +653,19 @@ impl<S: Storage> RaftNode<S> {
         self.reset_election_timer();
 
         if self.votes.len() >= self.majority() {
-            // Single-node group: elected unopposed.
+            // A single-voter group elects itself.
             self.become_leader();
             return;
         }
 
-        let term = self.current_term;
+        self.request_votes(self.current_term, false);
+    }
+
+    fn request_votes(&mut self, term: u64, pre: bool) {
         let last_log_index = self.storage.last_index();
         let last_log_term = self.last_log_term();
         for p in self.peers() {
-            self.send(
-                p,
-                term,
-                MessageBody::RequestVote {
-                    last_log_index,
-                    last_log_term,
-                },
-            );
+            self.send(p, term, MessageBody::RequestVote { last_log_index, last_log_term, pre });
         }
     }
 
@@ -638,29 +686,59 @@ impl<S: Storage> RaftNode<S> {
         self.recent_active.clear();
         self.quorum_elapsed = 0;
         self.acked_round.clear();
+        self.silence.clear();
+        self.snapshot_sent.clear();
         self.pending_reads.clear();
         self.ready_reads.clear();
-        // Assert leadership immediately so followers reset their election timers.
+        // Heartbeat at once so followers reset their election timers.
         self.broadcast_append();
     }
 
+    /// The caller must save a new term before anything is sent or appended.
     fn become_follower(&mut self, term: u64, leader: Option<u64>) {
         if term > self.current_term {
             self.current_term = term;
             self.voted_for = None;
-            self.persist_hard_state();
         }
         self.role = Role::Follower;
         self.leader_id = leader;
         self.transfer_target = None;
         self.transfer_elapsed = 0;
-        // A read this node registered as leader cannot be confirmed by it any more.
+        // These reads can no longer be confirmed by this node.
         self.pending_reads.clear();
         self.ready_reads.clear();
         self.reset_election_timer();
     }
 
     // ---- RPC handlers ----------------------------------------------------
+
+    /// Say whether we would vote for `from` in `term`. Changes nothing here, so nothing is saved.
+    fn handle_pre_vote(&mut self, from: u64, term: u64, last_index: u64, last_term: u64) {
+        let granted =
+            term > self.current_term && !self.has_live_leader() && self.log_covers_ours(last_index, last_term);
+        // A refusal carries our term, so a candidate that is behind catches up.
+        let term = if granted { term } else { self.current_term };
+        self.send(from, term, MessageBody::RequestVoteResp { granted, pre: true });
+    }
+
+    fn handle_pre_vote_granted(&mut self, from: u64, term: u64) {
+        // A leader found since, or a newer term, ends the round.
+        if self.role != Role::Follower || self.leader_id.is_some() || term != self.current_term + 1 {
+            return;
+        }
+        if self.is_voter() && self.voters.contains(&from) {
+            self.pre_votes.insert(from);
+            if self.pre_votes.len() >= self.majority() {
+                self.start_election();
+            }
+        }
+    }
+
+    /// Whether a log ending at `last_index` in `last_term` is at least as up to date as ours. Only
+    /// such a node may lead, or committed entries could be lost.
+    fn log_covers_ours(&self, last_index: u64, last_term: u64) -> bool {
+        (last_term, last_index) >= (self.last_log_term(), self.storage.last_index())
+    }
 
     fn handle_request_vote(
         &mut self,
@@ -670,31 +748,28 @@ impl<S: Storage> RaftNode<S> {
         cand_last_term: u64,
     ) {
         let mut granted = false;
-        // A lower term is stale; otherwise consider the request (a higher term
-        // was already adopted in `step`, clearing `voted_for`).
+        // Reject a stale term. A higher one was already adopted in `step`, which cleared
+        // `voted_for`.
         if term >= self.current_term {
-            let log_ok = cand_last_term > self.last_log_term()
-                || (cand_last_term == self.last_log_term()
-                    && cand_last_index >= self.storage.last_index());
+            let log_ok = self.log_covers_ours(cand_last_index, cand_last_term);
             let can_vote = self.voted_for.is_none() || self.voted_for == Some(from);
             if can_vote && log_ok {
                 granted = true;
                 self.voted_for = Some(from);
-                self.persist_hard_state();
-                // Granting a vote counts as hearing from a viable leader.
+                // Give the candidate we voted for time to win.
                 self.reset_election_timer();
             }
         }
+        self.persist_hard_state();
         let term = self.current_term;
-        self.send(from, term, MessageBody::RequestVoteResp { granted });
+        self.send(from, term, MessageBody::RequestVoteResp { granted, pre: false });
     }
 
     fn handle_request_vote_resp(&mut self, from: u64, term: u64, granted: bool) {
         if self.role != Role::Candidate || term != self.current_term {
             return; // stale or no longer campaigning
         }
-        // Only a *voter's* grant counts toward the majority — a learner (or a just-removed
-        // member) answering a stale solicitation must not swing an election.
+        // Count only voters: a reply from a learner or removed member must not swing an election.
         if granted && self.voters.contains(&from) {
             self.votes.insert(from);
             if self.votes.len() >= self.majority() {
@@ -703,10 +778,9 @@ impl<S: Storage> RaftNode<S> {
         }
     }
 
-    /// Leadership-transfer target: the (still live) leader told us to campaign immediately.
-    /// Skip the randomized wait — our log is complete, so we win the election it triggers.
+    /// The leader handed leadership to us: campaign now instead of waiting for the timeout.
     fn handle_timeout_now(&mut self, term: u64) {
-        // Stale sender, or we're not a voter (a learner must never campaign) → ignore.
+        // Ignore a stale sender. A non-voter must never campaign.
         if term < self.current_term || !self.is_voter() {
             return;
         }
@@ -724,7 +798,6 @@ impl<S: Storage> RaftNode<S> {
         leader_commit: u64,
         read_round: u64,
     ) {
-        // Reject a leader from an older term.
         if term < self.current_term {
             let t = self.current_term;
             self.send(
@@ -739,19 +812,18 @@ impl<S: Storage> RaftNode<S> {
             return;
         }
 
-        // Valid leader for our term: (re)acknowledge it and refresh the timer.
+        // A valid leader for our term.
         self.role = Role::Follower;
         self.leader_id = Some(from);
         self.reset_election_timer();
 
-        // Our snapshot boundary (0 if uncompacted). Entries at or below it are already
-        // committed and immutable; an append that reaches into that region is a stale or
-        // reordered message from before we snapshotted (the async transport can deliver one
-        // after an `InstallSnapshot`). It must never truncate or rewrite snapshotted state.
+        // The snapshot boundary (0 if uncompacted). Everything at or below it is committed, so it
+        // must never be truncated or rewritten. An append can still reach below it if it was
+        // delayed past an `InstallSnapshot`.
         let base = self.storage.first_index() - 1;
         let last_new_index = prev_log_index + entries.len() as u64;
 
-        // Fully covered by our snapshot ⇒ trivially satisfied; report our true match (`base`).
+        // Fully covered by the snapshot: report our real match point.
         if last_new_index <= base {
             let t = self.current_term;
             self.send(
@@ -762,9 +834,8 @@ impl<S: Storage> RaftNode<S> {
             return;
         }
 
-        // Log Matching: our entry at prev_log_index must have prev_log_term. Check only when
-        // prev_log_index lies within our live log (≥ base); below `base` the matching entry
-        // is inside the snapshot and is assumed to match (it is committed).
+        // Log Matching: our entry at `prev_log_index` must have `prev_log_term`. Below `base` that
+        // entry is in the snapshot and committed, so it matches.
         if prev_log_index >= base && self.storage.term(prev_log_index) != Some(prev_log_term) {
             let t = self.current_term;
             self.send(
@@ -779,31 +850,34 @@ impl<S: Storage> RaftNode<S> {
             return;
         }
 
-        // Splice in the new entries, truncating at the first conflict — but never touch an
-        // entry at or below the snapshot boundary.
+        // Append the new entries, truncating at the first conflict above the snapshot.
         let mut append_from = None;
+        let mut truncated = false;
         for (k, e) in entries.iter().enumerate() {
             let idx = prev_log_index + 1 + k as u64;
             if idx <= base {
-                continue; // covered by the snapshot — immutable
+                continue; // in the snapshot
             }
             if idx <= self.storage.last_index() {
                 if self.storage.term(idx) != Some(e.term) {
                     self.storage.truncate_suffix(idx);
+                    truncated = true;
                     append_from = Some(k);
                     break;
                 }
-                // identical entry already present — skip
+                // already present
             } else {
                 append_from = Some(k);
                 break;
             }
         }
         if let Some(k) = append_from {
-            self.storage.append(&entries[k..]);
-            // Appended entries may carry membership changes (and a truncation above may have
-            // dropped one) — re-derive the voter set from the log.
-            self.recompute_conf();
+            let new = &entries[k..];
+            self.storage.append(new);
+            // Recomputing reads the whole log, so do it only if the membership may have changed.
+            if truncated || new.iter().any(|e| e.entry_type == EntryType::ConfChange) {
+                self.recompute_conf();
+            }
         }
 
         if leader_commit > self.commit_index {
@@ -833,37 +907,42 @@ impl<S: Storage> RaftNode<S> {
         if self.role != Role::Leader || term != self.current_term {
             return; // stale response
         }
-        // Any answer in this term — success or a log mismatch — proves `from` still recognises
-        // this leader: it counts for CheckQuorum, and it acknowledges the round it echoes.
+        // Any answer in this term, even a log mismatch, shows `from` still accepts this leader. It
+        // counts for CheckQuorum and acks the round it echoes.
         self.recent_active.insert(from);
+        let returned = self.is_silent(from);
+        self.silence.insert(from, 0);
         let acked = self.acked_round.entry(from).or_insert(0);
         *acked = (*acked).max(read_round);
         if success {
             let prev = *self.match_index.get(&from).unwrap_or(&0);
-            // Reordered responses must never regress a peer's match point.
+            // A reordered response must not move a peer's match point back.
             let m = match_index.max(prev);
             self.match_index.insert(from, m);
             self.next_index.insert(from, m + 1);
             self.maybe_advance_commit();
-            // A pending leadership transfer fires the moment its target holds our whole log.
             if self.transfer_target == Some(from) && m >= self.storage.last_index() {
                 self.fire_timeout_now(from);
             }
-        } else {
-            // Log mismatch: back off `next_index` and retry immediately so the
-            // follower converges in O(divergence) round trips.
+            if m + 1 >= self.storage.first_index() {
+                self.snapshot_sent.remove(&from); // installed, even if its answer was lost
+            }
+            // A silent peer was sent no entries, so send what it missed.
+            if returned && m < self.storage.last_index() {
+                self.send_append(from);
+            }
+        } else if !self.snapshot_sent.contains_key(&from) {
+            // Log mismatch: step `next_index` back by one and retry at once.
             let next = self.next_index.get(&from).copied().unwrap_or(1);
             self.next_index.insert(from, next.saturating_sub(1).max(1));
             self.send_append(from);
         }
-        // After the commit index may have moved: a read waiting on this leader's first entry of
-        // its term can be confirmed by the same response that committed it.
+        // Runs last: this response may have committed the term's first entry, which reads wait for.
         self.advance_reads();
     }
 
-    /// Follower: install a snapshot the leader sent because it had compacted the entries we
-    /// still needed. Adopt it as our state (through `last_included_index`) and surface the
-    /// data for the caller to load into the engine via [`take_snapshot`](Self::take_snapshot).
+    /// Install a snapshot sent because the leader compacted entries we still need. The caller
+    /// collects the data with [`take_snapshot`](Self::take_snapshot).
     #[allow(clippy::too_many_arguments)]
     fn handle_install_snapshot(
         &mut self,
@@ -875,18 +954,17 @@ impl<S: Storage> RaftNode<S> {
         learners: Vec<u64>,
         data: Vec<u8>,
     ) {
-        // Reject a leader from an older term.
         if term < self.current_term {
             let t = self.current_term;
             self.send(from, t, MessageBody::InstallSnapshotResp { match_index: 0 });
             return;
         }
-        // Valid leader for our term: (re)acknowledge it and refresh the timer.
+        // A valid leader for our term.
         self.role = Role::Follower;
         self.leader_id = Some(from);
         self.reset_election_timer();
 
-        // Already at or past this snapshot → nothing to install; just report our match point.
+        // Already at or past this snapshot: just report our match point.
         if last_included_index <= self.commit_index {
             let t = self.current_term;
             let m = self.commit_index;
@@ -894,7 +972,7 @@ impl<S: Storage> RaftNode<S> {
             return;
         }
 
-        // Install: the snapshot supersedes our log and state through its index.
+        // The snapshot replaces our log and state through its index.
         self.storage.apply_snapshot(Snapshot {
             last_included_index,
             last_included_term,
@@ -905,8 +983,7 @@ impl<S: Storage> RaftNode<S> {
         self.commit_index = last_included_index;
         self.last_applied = last_included_index;
         self.pending_snapshot = Some((last_included_index, data));
-        // Adopt the membership the snapshot carried (the log below it, incl. any config
-        // changes, is gone — `conf_state` captured their effect).
+        // Adopt the membership the snapshot carried.
         self.recompute_conf();
 
         let t = self.current_term;
@@ -922,6 +999,8 @@ impl<S: Storage> RaftNode<S> {
             return; // stale response
         }
         self.recent_active.insert(from);
+        self.silence.insert(from, 0);
+        self.snapshot_sent.remove(&from);
         let prev = *self.match_index.get(&from).unwrap_or(&0);
         let m = match_index.max(prev);
         self.match_index.insert(from, m);
@@ -931,10 +1010,9 @@ impl<S: Storage> RaftNode<S> {
 
     // ---- commit / replication helpers ------------------------------------
 
-    /// Advance `commit_index` to the highest N such that a majority has
-    /// `match_index >= N` **and** `log[N].term == current_term` (the Figure-8
-    /// rule: a leader only commits entries from earlier terms indirectly, by
-    /// committing one of its own).
+    /// Advance `commit_index` to the highest N that a majority of voters hold and whose term is the
+    /// current one. Entries from earlier terms commit only indirectly, through a later entry of
+    /// this term (Figure 8 of the paper).
     fn maybe_advance_commit(&mut self) {
         let majority = self.majority();
         let mut n = self.storage.last_index();
@@ -947,8 +1025,8 @@ impl<S: Storage> RaftNode<S> {
                     .count();
                 if count >= majority {
                     self.commit_index = n;
-                    // A pending read may have been waiting on this leader's first commit of its
-                    // term — on a one-voter group no response ever arrives to trigger it.
+                    // This may be the term's first commit, which reads wait for. In a single-voter
+                    // group no response will arrive to trigger it.
                     self.advance_reads();
                     return;
                 }
@@ -957,24 +1035,57 @@ impl<S: Storage> RaftNode<S> {
         }
     }
 
+    /// Heartbeat every peer, with the entries each one needs. A silent peer gets none: it is
+    /// probably down, and the whole backlog would be rebuilt and resent on every tick.
     fn broadcast_append(&mut self) {
         for p in self.replication_peers() {
-            self.send_append(p);
+            if self.is_silent(p) {
+                self.send_entries(p, false);
+            } else {
+                self.send_append(p);
+            }
         }
+    }
+
+    /// Send new entries or a new read round now. A silent peer waits for the next heartbeat.
+    fn replicate(&mut self) {
+        for p in self.replication_peers() {
+            if !self.is_silent(p) {
+                self.send_append(p);
+            }
+        }
+    }
+
+    /// Whether `peer` has missed several heartbeats in a row (leader only).
+    pub fn is_silent(&self, peer: u64) -> bool {
+        self.silence.get(&peer).is_some_and(|ticks| *ticks > 3 * self.heartbeat_timeout)
     }
 
     fn send_append(&mut self, to: u64) {
         let last = self.storage.last_index();
         let next = self.next_index.get(&to).copied().unwrap_or(last + 1);
-        // If the follower needs entries the leader has already compacted away, catch it up
-        // with a snapshot instead of an `AppendEntries` it can't anchor.
-        if next < self.storage.first_index() {
-            self.send_snapshot(to);
+        if next >= self.storage.first_index() {
+            self.send_entries(to, true);
             return;
         }
+        // The follower needs entries already compacted away: send a snapshot. It is large, so give
+        // the follower time to answer before sending it again; until then just heartbeat.
+        if self.snapshot_sent.get(&to).is_some_and(|ticks| *ticks < 3 * self.election_timeout) {
+            self.send_entries(to, false);
+        } else {
+            self.snapshot_sent.insert(to, 0);
+            self.send_snapshot(to);
+        }
+    }
+
+    /// Send an `AppendEntries`. Without entries it only asserts leadership and carries the commit
+    /// index and read round; the answer still shows whether the logs match.
+    fn send_entries(&mut self, to: u64, with_entries: bool) {
+        let last = self.storage.last_index();
+        let next = self.next_index.get(&to).copied().unwrap_or(last + 1);
         let prev_log_index = next.saturating_sub(1);
         let prev_log_term = self.storage.term(prev_log_index).unwrap_or(0);
-        let entries = self.storage.entries(next, last);
+        let entries = if with_entries { self.storage.entries(next, last) } else { Vec::new() };
         let term = self.current_term;
         let leader_commit = self.commit_index;
         let read_round = self.read_round;
@@ -993,7 +1104,7 @@ impl<S: Storage> RaftNode<S> {
 
     fn send_snapshot(&mut self, to: u64) {
         let Some(snap) = self.storage.snapshot() else {
-            return; // nothing compacted yet — nothing to send
+            return;
         };
         let term = self.current_term;
         self.send(
@@ -1020,25 +1131,24 @@ impl<S: Storage> RaftNode<S> {
         });
     }
 
+    /// Save the term and vote, if they changed.
     fn persist_hard_state(&mut self) {
-        self.storage.save_hard_state(HardState {
-            current_term: self.current_term,
-            voted_for: self.voted_for,
-        });
+        let state = HardState { current_term: self.current_term, voted_for: self.voted_for };
+        if state != self.storage.hard_state() {
+            self.storage.save_hard_state(state);
+        }
     }
 
     fn majority(&self) -> usize {
         self.voters.len() / 2 + 1
     }
 
-    /// All voters except this node (materialized to release the `self` borrow
-    /// before the caller sends). Vote solicitation goes here — never to learners.
+    /// The other voters. Vote requests go only here, never to learners.
     fn peers(&self) -> Vec<u64> {
         self.voters.iter().copied().filter(|p| *p != self.id).collect()
     }
 
-    /// Everyone the leader replicates to: voters **and** learners, except this node. The
-    /// only membership difference a learner sees is that it isn't counted or solicited.
+    /// Everyone the leader replicates to: the other voters and the learners.
     fn replication_peers(&self) -> Vec<u64> {
         self.voters
             .iter()
@@ -1048,38 +1158,24 @@ impl<S: Storage> RaftNode<S> {
             .collect()
     }
 
-    /// Whether this node is a current voting member of the group.
     fn is_voter(&self) -> bool {
         self.voters.contains(&self.id)
     }
 
-    // ---- membership (single-server config changes, Phase 4b++ rest) -------
+    // ---- membership (single-server config changes) -------
 
-    /// Whether an uncommitted [`EntryType::ConfChange`] sits in the live log — Raft allows
-    /// only one membership change in flight at a time.
-    fn has_pending_conf_change(&self) -> bool {
-        let lo = (self.commit_index + 1).max(self.storage.first_index());
-        self.storage
-            .entries(lo, self.storage.last_index())
-            .iter()
-            .any(|e| e.entry_type == EntryType::ConfChange)
-    }
-
-    /// The membership as of `index` — `(voters, learners)`: the base config (snapshot
-    /// `conf_state` + `learners`, else bootstrap) folded with every config change in the log
-    /// up to and including `index`.
-    fn conf_at(&self, index: u64) -> (Vec<u64>, Vec<u64>) {
-        let (mut voters, mut learners) = match self.storage.snapshot() {
-            Some(s) => (s.conf_state, s.learners),
-            None => (self.bootstrap_conf.clone(), Vec::new()),
+    /// The `(voters, learners)` as of `index`, and the log index that set them: the base config
+    /// (snapshot, else bootstrap), overridden by the last membership change at or below `index`.
+    fn conf_at(&self, index: u64) -> (Vec<u64>, Vec<u64>, u64) {
+        let (mut voters, mut learners, mut set_at) = match self.storage.snapshot() {
+            Some(s) => (s.conf_state, s.learners, s.last_included_index),
+            None => (self.bootstrap_conf.clone(), Vec::new(), 0),
         };
-        // Each ConfChange entry records the absolute resulting membership, so the config as of
-        // `index` is simply the one from the highest-indexed change at or below it.
+        // Each entry records the full resulting membership, so the last one wins.
         for e in self.storage.entries(self.storage.first_index(), index) {
             if e.entry_type == EntryType::ConfChange {
                 if let Some((_, v, l)) = ConfChange::decode(&e.data) {
-                    voters = v;
-                    learners = l;
+                    (voters, learners, set_at) = (v, l, e.index);
                 }
             }
         }
@@ -1087,14 +1183,13 @@ impl<S: Storage> RaftNode<S> {
         voters.dedup();
         learners.sort_unstable();
         learners.dedup();
-        (voters, learners)
+        (voters, learners, set_at)
     }
 
-    /// Re-derive [`voters`](Self::voters) + [`learners`](Self::learners) from durable state
-    /// after any log mutation. A leader that finds itself no longer a voter steps down; a
-    /// transfer whose target lost voterhood is abandoned.
+    /// Re-derive the members after any log mutation. A leader that is no longer a voter steps down,
+    /// and a transfer to a node that is no longer a voter is dropped.
     fn recompute_conf(&mut self) {
-        (self.voters, self.learners) = self.conf_at(self.storage.last_index());
+        (self.voters, self.learners, self.conf_index) = self.conf_at(self.storage.last_index());
         if let Some(t) = self.transfer_target {
             if !self.voters.contains(&t) {
                 self.transfer_target = None;
@@ -1111,7 +1206,7 @@ impl<S: Storage> RaftNode<S> {
     }
 
     fn next_rand(&mut self) -> u64 {
-        // xorshift64 — deterministic, dependency-free.
+        // xorshift64
         let mut x = self.rng;
         x ^= x << 13;
         x ^= x >> 7;
@@ -1127,9 +1222,8 @@ impl<S: Storage> RaftNode<S> {
     }
 }
 
-/// Fold one membership change into the `(voters, learners)` sets. `AddNode` on a learner is
-/// a **promotion** (moves it across); `RemoveNode` drops the id from both; `AddLearner` on an
-/// existing voter is a no-op (never silently demote a voter).
+/// Apply one change to the member sets. `AddNode` moves a learner across to the voters.
+/// `AddLearner` on a voter is a no-op, so it never demotes one.
 fn apply_conf_change(voters: &mut Vec<u64>, learners: &mut Vec<u64>, cc: ConfChange) {
     match cc {
         ConfChange::AddNode(id) => {
@@ -1159,6 +1253,18 @@ mod tests {
         RaftNode::new(Config::new(id, voters.to_vec()), MemStorage::new())
     }
 
+    /// Node 1 of three, campaigning after node 2 said it would vote for it.
+    fn candidate() -> RaftNode<MemStorage> {
+        let mut n = node(1, &[1, 2, 3]);
+        while n.take_messages().is_empty() {
+            n.tick();
+        }
+        assert_eq!((n.role(), n.current_term()), (Role::Follower, 0), "only asking so far");
+        let body = MessageBody::RequestVoteResp { granted: true, pre: true };
+        n.step(Message { from: 2, to: 1, term: 1, body });
+        n
+    }
+
     #[test]
     fn single_node_self_elects_on_timeout() {
         let mut n = node(1, &[1]);
@@ -1173,15 +1279,32 @@ mod tests {
     }
 
     #[test]
-    fn candidate_votes_for_itself_and_persists_term() {
-        let mut n = node(1, &[1, 2, 3]);
-        // Force an election by ticking past the timeout.
-        for _ in 0..40 {
+    fn a_batch_is_sent_before_it_is_durable_but_counted_only_after() {
+        let mut n = node(1, &[1]);
+        while !n.is_leader() {
             n.tick();
-            if n.role() == Role::Candidate {
-                break;
-            }
         }
+        // Alone, the leader's own copy is the majority, so counting it early would commit at once.
+        assert_eq!(n.propose_batch(vec![b"a".to_vec(), b"b".to_vec()]), Ok(1));
+        assert!(n.take_committed().is_empty(), "not durable, so not committed");
+        n.sync();
+        assert_eq!(n.take_committed().len(), 2);
+
+        let mut n = candidate();
+        let (term, body) = (n.current_term(), MessageBody::RequestVoteResp { granted: true, pre: false });
+        n.step(Message { from: 2, to: 1, term, body });
+        n.take_messages();
+        n.propose_batch(vec![b"a".to_vec(), b"b".to_vec()]).unwrap();
+        let sent = n.take_messages();
+        assert_eq!(sent.len(), 2, "one message per follower, before the fsync");
+        assert!(sent.iter().all(
+            |m| matches!(&m.body, MessageBody::AppendEntries { entries, .. } if entries.len() == 2)
+        ));
+    }
+
+    #[test]
+    fn candidate_votes_for_itself_and_persists_term() {
+        let n = candidate();
         assert_eq!(n.role(), Role::Candidate);
         assert_eq!(n.voted_for(), Some(1));
         assert_eq!(n.storage().hard_state().current_term, n.current_term());
@@ -1190,27 +1313,16 @@ mod tests {
 
     #[test]
     fn rejects_vote_for_shorter_log() {
-        // A leader builds a 2-entry log, then a candidate with an empty log asks
-        // for a vote in a higher term: the up-to-date check must reject it.
-        let mut leader = node(1, &[1, 2, 3]);
-        // Drive to candidate, then hand it a majority by injecting one granted
-        // vote (self + node 2 = 2 of 3).
-        for _ in 0..40 {
-            leader.tick();
-            if leader.role() == Role::Candidate {
-                break;
-            }
-        }
+        let mut leader = candidate();
         let term = leader.current_term();
         let _ = leader.take_messages();
         leader.step(Message {
             from: 2,
             to: 1,
             term,
-            body: MessageBody::RequestVoteResp { granted: true },
+            body: MessageBody::RequestVoteResp { granted: true, pre: false },
         });
         assert!(leader.is_leader());
-        // drain election traffic
         let _ = leader.take_messages();
         leader.propose(b"a".to_vec()).unwrap();
         leader.propose(b"b".to_vec()).unwrap();
@@ -1223,15 +1335,16 @@ mod tests {
             body: MessageBody::RequestVote {
                 last_log_index: 0,
                 last_log_term: 0,
+                pre: false,
             },
         });
         let out = leader.take_messages();
         let granted = matches!(
             out.last().map(|m| &m.body),
-            Some(MessageBody::RequestVoteResp { granted: true })
+            Some(MessageBody::RequestVoteResp { granted: true, .. })
         );
         assert!(!granted, "must not vote for a candidate with a shorter log");
-        // It did adopt the higher term, though.
+        // It still adopts the higher term.
         assert_eq!(leader.role(), Role::Follower);
     }
 
@@ -1241,11 +1354,10 @@ mod tests {
 
     #[test]
     fn stale_append_below_snapshot_is_ignored() {
-        // Reproduces the integration bug: with an async, reordering transport a follower can
-        // receive an `AppendEntries` referencing entries it has already snapshotted away. It
-        // must neither panic nor rewrite the immutable snapshot region.
+        // A reordering transport can deliver an append for entries already snapshotted. It must not
+        // panic or rewrite them.
         let mut n = node(2, &[1, 2, 3]);
-        // Install a snapshot up to index 64 (as if the leader compacted past us).
+        // Install a snapshot through index 64.
         n.step(Message {
             from: 1,
             to: 2,
@@ -1261,11 +1373,10 @@ mod tests {
         assert_eq!(n.first_index(), 65);
         assert_eq!(n.last_log_index(), 64);
         assert_eq!(n.commit_index(), 64);
-        let _ = n.take_snapshot(); // drain the installed snapshot
+        let _ = n.take_snapshot();
         let _ = n.take_messages();
 
-        // A stale, fully-covered append (entries 1..=5) arrives late — trivially satisfied,
-        // must not touch the log.
+        // A late append, fully covered by the snapshot, must not touch the log.
         n.step(Message {
             from: 1,
             to: 2,
@@ -1280,15 +1391,14 @@ mod tests {
         });
         assert_eq!(n.first_index(), 65, "snapshot boundary preserved");
         assert_eq!(n.last_log_index(), 64, "no entries below the snapshot were spliced in");
-        // It acks its true match point (the snapshot index).
+        // It acks its real match point, the snapshot index.
         let ack = n.take_messages();
         assert!(matches!(
             ack.last().map(|m| &m.body),
             Some(MessageBody::AppendEntriesResp { success: true, match_index: 64, .. })
         ));
 
-        // A stale append that *starts* below the snapshot but extends above it must splice in
-        // only the portion above the boundary (indices 65..=70).
+        // An append that crosses the boundary adds only the entries above it (65..=70).
         n.step(Message {
             from: 1,
             to: 2,
@@ -1306,9 +1416,7 @@ mod tests {
         assert_eq!(n.storage().term(65), Some(1));
     }
 
-    /// Drive a fresh node to leadership in a group where it holds a majority alone-ish; here we
-    /// use a single-node group so it self-elects, which is enough to exercise the leader-only
-    /// membership-change guards.
+    /// A single-node group's leader, enough to test the leader-only membership checks.
     fn solo_leader(id: u64) -> RaftNode<MemStorage> {
         let mut n = node(id, &[id]);
         for _ in 0..40 {
@@ -1318,7 +1426,21 @@ mod tests {
             }
         }
         assert!(n.is_leader());
+        n.propose(Vec::new()).unwrap(); // a leader's no-op, committed at once
         n
+    }
+
+    /// A new leader may hold a membership change its predecessor never committed. It must settle
+    /// the log before starting another.
+    #[test]
+    fn a_new_leader_commits_before_it_changes_the_membership() {
+        let mut n = node(1, &[1]);
+        while !n.is_leader() {
+            n.tick();
+        }
+        assert_eq!(n.propose_conf_change(ConfChange::AddLearner(2)), Err(ProposeError::NotReady));
+        n.propose(Vec::new()).unwrap();
+        assert!(n.propose_conf_change(ConfChange::AddLearner(2)).is_ok());
     }
 
     #[test]
@@ -1326,13 +1448,12 @@ mod tests {
         let mut n = solo_leader(1);
         assert_eq!(n.voters(), &[1]);
 
-        // Adding a voter takes effect immediately (on append), before commit.
+        // Effective on append, before commit.
         let idx = n.propose_conf_change(ConfChange::AddNode(2)).unwrap();
         assert_eq!(n.voters(), &[1, 2]);
         assert!(idx >= 1);
 
-        // A second change while the first is uncommitted is rejected (node 2 never acks in this
-        // solo harness, so the AddNode stays pending).
+        // Node 2 never acks here, so the first change stays pending.
         assert_eq!(
             n.propose_conf_change(ConfChange::AddNode(3)),
             Err(ProposeError::ConfChangeInProgress)
@@ -1342,7 +1463,6 @@ mod tests {
     #[test]
     fn leader_refuses_to_remove_itself() {
         let mut n = solo_leader(1);
-        // A leader can't remove *itself* (that needs a leadership transfer first, deferred).
         assert_eq!(
             n.propose_conf_change(ConfChange::RemoveNode(1)),
             Err(ProposeError::CannotRemoveLeader)
@@ -1351,7 +1471,7 @@ mod tests {
 
     #[test]
     fn non_leader_conf_change_is_rejected() {
-        let mut n = node(2, &[1, 2, 3]); // a follower
+        let mut n = node(2, &[1, 2, 3]);
         assert_eq!(
             n.propose_conf_change(ConfChange::AddNode(4)),
             Err(ProposeError::NotLeader)
@@ -1360,16 +1480,13 @@ mod tests {
 
     #[test]
     fn config_recovers_from_the_log_on_restart() {
-        // A leader adds a voter, then we rebuild a node from the same durable storage: the
-        // recovered config must include the added voter (derived from the log), not the stale
-        // bootstrap config.
         let storage = {
             let mut n = solo_leader(1);
             n.propose_conf_change(ConfChange::AddNode(2)).unwrap();
             assert_eq!(n.voters(), &[1, 2]);
             n.storage().clone()
         };
-        // Restart with the *bootstrap* config [1] — the log's ConfChange must override it.
+        // Restart with the bootstrap config [1]; the log's change must override it.
         let restarted = RaftNode::new(Config::new(1, vec![1]), storage);
         assert_eq!(restarted.voters(), &[1, 2], "membership recovered from the log");
     }
