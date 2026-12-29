@@ -1,27 +1,26 @@
-//! Serving a **replicated** PD node: the `PdService` (leader-only, with redirect) and the
-//! `RaftService` (peer-to-peer replication) over one `tonic` server, both backed by a
-//! [`PdGroup`].
+//! Serving a replicated PD node: `PdService` for clients and `RaftService` for peer replication,
+//! on one `tonic` server, both backed by a [`PdGroup`].
 //!
-//! A follower answers no PD request itself — timestamps and placement must come from the one
-//! leader, or snapshot isolation could see two timestamp streams. Instead it fails the call
-//! with `UNAVAILABLE` and the **current leader's address**, so the caller retries there. Reads
-//! (`GetRegion`/`ListRegions`) are served from the leader's up-to-date [`PdFsm`]; writes
-//! (`GetTimestamp`/`Heartbeat`) go through Raft.
+//! Only the leader answers PD requests, because two sources of timestamps would break snapshot
+//! isolation. A follower fails the call with `UNAVAILABLE` and the leader's address, and the caller
+//! retries there. The leader serves reads from its [`PdFsm`](crate::replicated::PdFsm); timestamps,
+//! heartbeats and declarations go through the [`PdGroup`] actor.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
+use arcux_rpc::kv::kv_service_client::KvServiceClient;
 use arcux_rpc::pd::pd_service_server::{PdService, PdServiceServer};
 use arcux_rpc::pd::{
-    GetRegionRequest, GetRegionResponse, GetTimestampRequest, GetTimestampResponse,
-    CreateTableRequest, CreateTableResponse, HeartbeatRequest, HeartbeatResponse,
-    ListRegionsRequest, ListRegionsResponse, ListTablesRequest, ListTablesResponse,
+    CreateTableRequest, CreateTableResponse, GetRegionRequest, GetRegionResponse,
+    GetTimestampRequest, GetTimestampResponse, HeartbeatRequest, HeartbeatResponse,
+    ListTablesRequest, ListTablesResponse,
 };
 use arcux_rpc::raft::raft_service_server::{RaftService, RaftServiceServer};
 use arcux_rpc::raft::{
@@ -29,14 +28,32 @@ use arcux_rpc::raft::{
     RequestVoteRequest, RequestVoteResponse, TimeoutNowRequest, TimeoutNowResponse,
 };
 
-use crate::cluster::now_ms;
-use arcux_rpc::kv::kv_service_client::KvServiceClient;
-
+use crate::cluster::{now_ms, SilenceWatch};
 use crate::convert::{
-    list_tables_response, placed_to_proto, regime_from_proto, replica_set_from_proto,
-    node_addr_to_proto, replica_set_to_proto, table_to_proto,
+    list_tables_response, node_addr_to_proto, regime_from_proto, replica_set_from_proto,
+    replica_set_to_proto, table_to_proto,
 };
 use crate::raft_group::{self, PdGroup, PdGroupOptions};
+
+/// When PD gives up on a silent node. See [`Health`](crate::Health).
+#[derive(Clone, Copy, Debug)]
+pub struct FailureDetector {
+    pub down_after: Duration,
+    /// Long enough for a restart or a short outage: replacing a node copies all its data.
+    pub lost_after: Duration,
+    /// How often to look.
+    pub interval: Duration,
+}
+
+impl Default for FailureDetector {
+    fn default() -> Self {
+        FailureDetector {
+            down_after: Duration::from_secs(6),
+            lost_after: Duration::from_secs(5 * 60),
+            interval: Duration::from_secs(1),
+        }
+    }
+}
 
 /// The refusal for a heartbeat whose node id already belongs to another data directory.
 fn identity_conflict(node_id: u64, bound: &str) -> Status {
@@ -47,7 +64,6 @@ fn identity_conflict(node_id: u64, bound: &str) -> Status {
     ))
 }
 
-/// How a regime reads in an error a person will see.
 fn regime_name(regime: crate::Regime) -> &'static str {
     match regime {
         crate::Regime::Cp => "CP",
@@ -55,7 +71,6 @@ fn regime_name(regime: crate::Regime) -> &'static str {
     }
 }
 
-/// The `PdService` handler for a replicated node. Clones share the same [`PdGroup`].
 #[derive(Clone)]
 pub struct ReplicatedPdApi {
     group: PdGroup,
@@ -66,7 +81,7 @@ impl ReplicatedPdApi {
         ReplicatedPdApi { group }
     }
 
-    /// The error a follower returns so the caller retries against the leader.
+    /// The error a follower returns, so the caller retries against the leader.
     fn redirect(&self) -> Status {
         match self.group.leader_addr() {
             Some(addr) => Status::unavailable(format!("not pd leader; leader at {addr}")),
@@ -116,36 +131,34 @@ impl PdService for ReplicatedPdApi {
         request: Request<HeartbeatRequest>,
     ) -> Result<Response<HeartbeatResponse>, Status> {
         let req = request.into_inner();
-        // A node id belongs to one data directory. Refused before proposing, so an impostor's
-        // address never reaches the membership view — where it would redirect every peer's Raft
-        // traffic for that id to a disk that holds none of its log.
+        // A node id belongs to one data directory. Refuse an impostor before proposing: its address
+        // in the membership view would send peers' Raft traffic to a disk without that log.
         if let Some(bound) = self.group.fsm().store_conflict(req.node_id, &req.store_id) {
             return Err(identity_conflict(req.node_id, &bound));
         }
         let reported = req.regions.iter().map(replica_set_from_proto).collect();
         match self.group.heartbeat(req.node_id, req.address, reported, now_ms(), req.store_id.clone()).await {
-            // Two first heartbeats for one id can race past the check above; `apply` binds the
-            // first, and the loser learns it here.
+            // Two first heartbeats for one id can race past the check above. `apply` binds the
+            // first store, and the loser learns of it here.
             Some(_) if self.group.fsm().store_conflict(req.node_id, &req.store_id).is_some() => {
                 let bound = self.group.fsm().store_conflict(req.node_id, &req.store_id).unwrap_or_default();
                 Err(identity_conflict(req.node_id, &bound))
             }
-            Some(assigned) => {
+            Some((assigned, catalog_version)) => {
                 let fsm = self.group.fsm();
                 Ok(Response::new(HeartbeatResponse {
                     regions: assigned.iter().map(replica_set_to_proto).collect(),
-                    catalog_version: fsm.catalog_version(),
-                    // The catalog and the voter addresses ride with the assignment: between them
-                    // a node can resolve a table name to the id its keys are stored under, and
-                    // reach the other voters of a region it has just been handed.
+                    catalog_version,
+                    // Lets the node resolve table names to ids and reach the other voters of a
+                    // region it was just given.
                     tables: fsm.catalog().iter().map(table_to_proto).collect(),
                     nodes: fsm
                         .node_addrs()
                         .iter()
                         .map(|(id, addr)| node_addr_to_proto(*id, addr))
                         .collect(),
-                    // The target a founding node measures itself against: `desired` alone cannot
-                    // say whether a one-voter region is complete or is the first of three.
+                    // `desired` alone cannot tell a founding node whether a one-voter region is
+                    // complete or is the first of three.
                     replicas: fsm.replicas() as u32,
                 }))
             }
@@ -153,12 +166,6 @@ impl PdService for ReplicatedPdApi {
         }
     }
 
-    /// PD's catalog — the authoritative one it allocated ids for and carved regions from.
-    /// Leader-served like the other reads, so the view reflects the committed log.
-    ///
-    /// The conflict list is always empty now: a table exists because PD declared it, so two nodes
-    /// cannot describe one differently. The field stays on the wire (append-only) and its
-    /// detection is gone with the per-node declarations it used to compare.
     async fn list_tables(
         &self,
         _request: Request<ListTablesRequest>,
@@ -166,29 +173,14 @@ impl PdService for ReplicatedPdApi {
         if !self.group.is_leader() {
             return Err(self.redirect());
         }
-        let fsm = self.group.fsm();
-        Ok(Response::new(list_tables_response(fsm.catalog(), Vec::new())))
+        Ok(Response::new(list_tables_response(self.group.fsm().catalog())))
     }
 
-    async fn list_regions(
-        &self,
-        _request: Request<ListRegionsRequest>,
-    ) -> Result<Response<ListRegionsResponse>, Status> {
-        if !self.group.is_leader() {
-            return Err(self.redirect());
-        }
-        let regions = self.group.fsm().list().iter().map(placed_to_proto).collect();
-        Ok(Response::new(ListRegionsResponse { regions }))
-    }
-
-    /// Declare a table cluster-wide: carve it out of the region table through Raft, then **push**
-    /// the new assignment to every node rather than letting them wait out a heartbeat tick.
+    /// Declare a table through Raft, then push the new assignment to the nodes.
     ///
-    /// The push is an optimization, not a correctness requirement — the periodic heartbeat is the
-    /// safety net, so a nudge that fails to land costs latency and nothing else. What it does buy
-    /// is the ack: a CP region cannot serve until a majority of its voters host it, so waiting for
-    /// that majority to confirm is both faster than a tick and the honest point at which the table
-    /// is actually usable.
+    /// For a CP table, success means a majority of its voters confirmed hosting the region, so it
+    /// can serve. `Unavailable` after the declaration means it exists but is not ready yet; nodes
+    /// that missed the push converge on their next heartbeat.
     async fn create_table(
         &self,
         request: Request<CreateTableRequest>,
@@ -198,8 +190,8 @@ impl PdService for ReplicatedPdApi {
         }
         let req = request.into_inner();
         if req.name.is_empty() || req.name == crate::DEFAULT_TABLE_NAME {
-            // Both name the built-in `default` table. Refused here, explicitly: `apply` ignores
-            // the declaration, and resolving it afterwards would report a leadership error.
+            // Both name the built-in table. `apply` would ignore the declaration, and the caller
+            // would see a misleading leadership error.
             return Err(Status::invalid_argument(format!(
                 "create_table: {:?} is reserved — it is the table an omitted table name resolves to",
                 crate::DEFAULT_TABLE_NAME
@@ -211,11 +203,8 @@ impl PdService for ReplicatedPdApi {
         else {
             return Err(self.redirect());
         };
-        // A declaration of a name that already exists resolves to the existing table — which is
-        // only the right answer if it has the regime this caller asked for. Two creates of one
-        // name racing with different regimes both reach here; the loser must hear that it lost,
-        // not be told its table exists as requested. A same-regime re-create stays a success, so
-        // a retry after a lost reply gets the answer the first attempt earned.
+        // An existing name resolves to the existing table, so a retry after a lost reply succeeds.
+        // If the regimes differ, the caller did not get the table it asked for and must be told.
         if carved.regime != regime {
             return Err(Status::already_exists(format!(
                 "table {:?} already exists as {}",
@@ -248,12 +237,12 @@ impl PdService for ReplicatedPdApi {
 }
 
 impl ReplicatedPdApi {
-    /// Tell every known node to re-read its assignment now, concurrently. Returns the ids that
-    /// confirmed applying at least `version`. Best-effort — an unreachable node simply misses the
-    /// shortcut and converges on its next heartbeat.
+    /// Ask every live node to re-read its assignment now, concurrently. That includes nodes with no
+    /// region: a client may ask them about the new table too. Returns the ids that confirmed applying
+    /// at least `version`. Best-effort.
     async fn push_reconcile(&self, version: u64) -> Vec<u64> {
-        let nodes: std::collections::BTreeMap<u64, String> =
-            self.group.fsm().list().into_iter().map(|p| (p.node_id, p.address)).collect();
+        let live = self.group.fsm().members().nodes_in(crate::Health::Live);
+        let nodes = self.group.fsm().node_addrs().into_iter().filter(|(id, _)| live.contains(id));
 
         let mut tasks = Vec::new();
         for (id, addr) in nodes {
@@ -274,8 +263,7 @@ impl ReplicatedPdApi {
     }
 }
 
-/// The `RaftService` handler — PD replicas replicating to one another. PD is a single group, so
-/// the request's `group_id` is not dispatched on.
+/// The `RaftService` handler for PD replicas. PD is a single group, so `group_id` is ignored.
 #[derive(Clone)]
 pub struct PdRaftApi {
     group: PdGroup,
@@ -328,73 +316,66 @@ impl RaftService for PdRaftApi {
     }
 }
 
-/// Serve a replicated PD node (both services) on an already-bound listener until `shutdown`
-/// resolves. Runs the failure-detector sweep on whichever node is leader. Used by [`serve`] and
-/// the in-process cluster test.
+/// Serve both services on a bound listener until `shutdown` resolves, running the failure detector
+/// while this node is leader.
 pub async fn serve_on<F>(
     group: PdGroup,
     listener: TcpListener,
-    fd_timeout_ms: u64,
-    fd_interval_ms: u64,
+    detector: FailureDetector,
     shutdown: F,
 ) -> Result<(), tonic::transport::Error>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    // Failure detector: the leader marks silent nodes down in its (replicated) membership view.
-    let sweeper = group.clone();
-    let interval = fd_interval_ms.max(1);
+    // Its verdicts go through Raft, so every replica agrees on them.
+    let detecting = group.clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(interval));
+        let mut tick = tokio::time::interval(detector.interval);
+        let mut watch = SilenceWatch::default();
         loop {
             tick.tick().await;
-            if sweeper.is_leader() {
-                for id in sweeper.fsm().members().sweep(now_ms(), fd_timeout_ms) {
-                    eprintln!("[pd raft] leader: node {id} marked down (no heartbeat in {fd_timeout_ms}ms)");
-                }
+            if !detecting.is_leader() {
+                watch = SilenceWatch::default(); // heartbeats now go to another leader
+                continue;
+            }
+            let heard = detecting.fsm().members().heard();
+            for verdict in watch.overdue(&heard, Instant::now(), detector.down_after, detector.lost_after) {
+                detecting.mark(verdict);
             }
         }
     });
 
     Server::builder()
         .add_service(PdServiceServer::new(ReplicatedPdApi::new(group.clone())))
-        .add_service(RaftServiceServer::new(PdRaftApi::new(group)))
+        .add_service(RaftServiceServer::new(PdRaftApi::new(group)).max_decoding_message_size(usize::MAX))
         .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
         .await
 }
 
-/// Build a PD Raft group for `node_id` in the `addrs` topology and start it. The returned handle
-/// drives replication; pair it with [`serve_on`] to expose the services.
-/// Start a PD replica whose Raft log lives under `data_dir`. The log is durable, so the
-/// committed TSO high-water and placement survive a full-cluster restart — without which a new
-/// leader could reissue a timestamp a previous one already served.
+/// Start PD replica `node_id` of the `addrs` topology. Pair the handle with [`serve_on`].
+///
+/// The Raft log under `data_dir` is durable, so the committed TSO high-water survives a
+/// full-cluster restart. Without it a new leader could reissue timestamps.
 pub fn start_group(
     node_id: u64,
     addrs: std::collections::HashMap<u64, String>,
     data_dir: impl AsRef<std::path::Path>,
 ) -> std::io::Result<PdGroup> {
-    let voters: Vec<u64> = {
-        let mut v: Vec<u64> = addrs.keys().copied().collect();
-        v.sort_unstable();
-        v
-    };
+    let mut voters: Vec<u64> = addrs.keys().copied().collect();
+    voters.sort_unstable();
     let storage = arcux_raft_wal::WalStorage::open(data_dir.as_ref().join("raft"))?;
     Ok(raft_group::start(PdGroupOptions { id: node_id, voters, addrs, storage }))
 }
 
-/// Default failure-detector timing for a replicated PD (mirrors the single-process server).
-pub const DEFAULT_FD_TIMEOUT_MS: u64 = 6_000;
-pub const DEFAULT_FD_INTERVAL_MS: u64 = 1_000;
-
-/// Open a replicated PD node and serve until Ctrl-C. `addrs` maps every voter id to its PD
-/// serving address (including this node's own `listen`).
-/// `replicas` is how many voters each data region is grown toward.
+/// Open a replicated PD node and serve until Ctrl-C. `addrs` maps every voter id, including this
+/// node's, to its PD address. `replicas` is the voter count each data region is kept at.
 pub async fn serve(
     node_id: u64,
     addrs: std::collections::HashMap<u64, String>,
     listen: std::net::SocketAddr,
     data_dir: impl AsRef<std::path::Path>,
     replicas: usize,
+    detector: FailureDetector,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let data_dir = data_dir.as_ref();
     let group = start_group(node_id, addrs, data_dir)?;
@@ -409,6 +390,6 @@ pub async fn serve(
         let _ = tokio::signal::ctrl_c().await;
         eprintln!("arcux-pd node {node_id} shutting down");
     };
-    serve_on(group, listener, DEFAULT_FD_TIMEOUT_MS, DEFAULT_FD_INTERVAL_MS, shutdown).await?;
+    serve_on(group, listener, detector, shutdown).await?;
     Ok(())
 }

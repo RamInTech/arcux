@@ -1,48 +1,40 @@
-//! The on-disk format marker — what stops a directory written before numeric table ids from
-//! being served under them.
+//! On-disk format and identity markers for a data directory.
 //!
-//! Table keys used to be name-prefixed (`orders/o1`); they are now `be32(id) ++ o1`, and PD's
-//! region table and catalog changed shape with them. Nothing detects that by itself: an old
-//! directory opens cleanly and every key in it simply belongs to a table nobody can name. So a
-//! directory states its format, and a node refuses one it does not recognize.
+//! An old directory would open cleanly but be misread, so each directory states its format and an
+//! unrecognized one is refused. There is no migration.
 //!
-//! There is no migration. This is a pre-production system, and rewriting every key of an old
-//! directory is a great deal of machinery for data nobody has.
-//!
-//! Lives in `pd` because both a data node and PD need it, and `pd` is the lowest crate they
-//! share (`server` depends on `pd`; `pd` does not depend on `engine`) — the same reasoning that
-//! put the region-boundary helpers in [`crate::region`].
+//! This lives in `pd` because it is the lowest crate that data nodes and PD share.
 
 use std::io;
 use std::path::Path;
 
-use crate::persist::atomic_write;
+use arcux_engine::fsutil::atomic_write;
 
-/// The current on-disk format. Bump when a change makes an existing directory unreadable.
+/// The current on-disk format. Bump it when a change makes existing directories unreadable.
 ///
-/// 1. name-prefixed table keys (`orders/o1`), node-declared catalog.
-/// 2. numeric table ids: `be32(id) ++ key`, PD-allocated ids, PD-owned catalog.
-/// 3. CP timestamps from PD's oracle. Until now each node stamped from its own clock, whose
-///    values track wall-clock milliseconds; PD's replicated oracle is a counter, and its
-///    timestamps are far *below* them. Opening a format-2 directory under it would write new
-///    versions beneath the old ones — MVCC orders versions by `commit_ts`, so reads would keep
-///    returning the superseded value. Refused instead.
-pub const FORMAT: u32 = 3;
+/// 1. Name-prefixed table keys (`orders/o1`) and a node-declared catalog. Has no marker file.
+/// 2. Numeric table ids: keys are `be32(id) ++ key`, and PD owns the ids and the catalog.
+/// 3. CP timestamps come from PD's oracle, a counter far below the wall-clock timestamps format 2
+///    used. In a format-2 directory new versions would sort beneath old ones, and reads would
+///    return stale values.
+/// 4. Data keys escape and terminate the user key, and `raft.snapshot` holds a region's stored
+///    state rather than its latest values. PD's own files did not change, but PD binds each node id
+///    to its data directory, so fresh node directories need a fresh PD directory too.
+pub const FORMAT: u32 = 4;
 
 const FORMAT_FILE: &str = "format";
 const MARKER_PREFIX: &str = "arcux-format";
 
 /// Check `dir`'s format, stamping it if the directory is new or empty.
 ///
-/// A format-1 directory has no marker at all, so absence alone cannot mean "fresh" — an
-/// unmarked directory with anything in it is an old one, and is refused. `what` names the
-/// directory in that error ("data", "PD data").
+/// A non-empty directory with no marker is format 1 and is refused. `what` names the directory in
+/// errors ("data", "PD data").
 pub fn check_or_init(dir: impl AsRef<Path>, what: &str) -> io::Result<()> {
     let dir = dir.as_ref();
     std::fs::create_dir_all(dir)?;
     let path = dir.join(FORMAT_FILE);
 
-    if let Some(bytes) = crate::persist::read_optional(&path)? {
+    if let Some(bytes) = arcux_engine::fsutil::read_optional(&path)? {
         let text = String::from_utf8_lossy(&bytes);
         let found: Option<u32> =
             text.trim().strip_prefix(MARKER_PREFIX).and_then(|v| v.trim().parse().ok());
@@ -54,6 +46,12 @@ pub fn check_or_init(dir: impl AsRef<Path>, what: &str) -> io::Result<()> {
                  would land beneath the versions already there and reads would return the old \
                  ones. There is no migration — point --data at a fresh directory, or delete this \
                  one to start over",
+                dir.display()
+            ))),
+            Some(3) => Err(mismatch(format!(
+                "{what} directory '{}' was written before keys were stored with a terminator, so \
+                 its keys would be misread. There is no migration — start over with fresh \
+                 directories for PD and every node",
                 dir.display()
             ))),
             Some(other) => Err(mismatch(format!(
@@ -69,7 +67,7 @@ pub fn check_or_init(dir: impl AsRef<Path>, what: &str) -> io::Result<()> {
         };
     }
 
-    // No marker: fresh if the directory holds nothing, an old (format 1) one otherwise.
+    // No marker: fresh if the directory is empty, format 1 otherwise.
     if dir.read_dir()?.next().is_some() {
         return Err(mismatch(format!(
             "{what} directory '{}' was written by an older arcux: table keys were name-prefixed \
@@ -87,22 +85,19 @@ fn mismatch(msg: String) -> io::Error {
 
 const IDENTITY_FILE: &str = "identity";
 
-/// Bind `dir` to the process that owns it — `role` (`"node"` or `"pd"`) and its `id` — and
-/// return the directory's **store id**, a random token minted the first time it is claimed.
+/// Bind `dir` to its owner, `role` (`"node"` or `"pd"`) and `id`, and return the directory's
+/// store id: a random token minted on the first claim.
 ///
-/// A Raft replica is its node id *and* its disk: the log and the votes it holds were cast under
-/// that id. Started under another id, the same disk would vote twice in one election; two
-/// processes under one id would let a leader count one acknowledgement from the wrong disk.
-/// Either breaks the majority-overlap argument Raft's safety rests on, and before this nothing
-/// stopped either — a directory reused as `-n 5`, or a second `-n 2`, just started.
+/// A Raft replica is its id and its disk together. The same disk under a second id could vote twice
+/// in one election, and two disks under one id would let a leader count the wrong acknowledgement.
+/// Either breaks Raft's majority overlap, so any other owner is refused.
 ///
-/// So the directory remembers its owner and refuses anyone else, and the store id lets PD tell
-/// two processes claiming one node id apart. A directory from before this file existed is
-/// adopted by whichever id opens it first, which is the most that can be known about it.
+/// The store id lets PD tell apart two processes claiming one node id. A directory with no identity
+/// file is adopted by the first id to open it.
 pub fn claim_identity(dir: impl AsRef<Path>, role: &str, id: u64) -> io::Result<String> {
     let dir = dir.as_ref();
     let path = dir.join(IDENTITY_FILE);
-    if let Some(bytes) = crate::persist::read_optional(&path)? {
+    if let Some(bytes) = arcux_engine::fsutil::read_optional(&path)? {
         let text = String::from_utf8_lossy(&bytes);
         let (owner, store) = parse_identity(&text).ok_or_else(|| {
             mismatch(format!(
@@ -134,8 +129,8 @@ fn parse_identity(text: &str) -> Option<((String, u64), String)> {
     Some(((role.to_string(), id.trim().parse().ok()?), store))
 }
 
-/// 128 random bits, hex. `RandomState` seeds each instance from the OS's randomness, so two
-/// hashers built here share no key — no crate needed for a token that only has to be unique.
+/// 128 random bits as hex. `RandomState` is seeded from OS randomness, which is enough for a token
+/// that only has to be unique.
 fn new_store_id() -> String {
     use std::hash::{BuildHasher, Hasher};
     let mut out = String::with_capacity(32);
@@ -162,13 +157,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         check_or_init(dir.path(), "data").expect("fresh directory");
         assert!(dir.path().join(FORMAT_FILE).exists(), "the marker is written");
-        // Idempotent: opening the same directory again is fine.
         check_or_init(dir.path(), "data").expect("already stamped");
     }
 
     #[test]
     fn a_directory_with_data_and_no_marker_is_refused() {
-        // Exactly what a format-1 data directory looks like: files, no marker.
+        // A format-1 data directory has files but no marker.
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("00000000000000000002.wal"), b"old").expect("write");
 
@@ -182,6 +176,16 @@ mod tests {
         std::fs::write(dir.path().join(FORMAT_FILE), b"arcux-format 99\n").expect("write");
         let err = check_or_init(dir.path(), "PD data").expect_err("a future format is refused");
         assert!(err.to_string().contains("format 99"), "the error names what it found: {err}");
+    }
+
+    #[test]
+    fn every_older_format_is_refused() {
+        for old in 1..FORMAT {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(dir.path().join(FORMAT_FILE), format!("arcux-format {old}\n")).expect("write");
+            let err = check_or_init(dir.path(), "data").expect_err("an older format is refused");
+            assert!(err.to_string().contains("no migration"), "format {old}: {err}");
+        }
     }
 
     #[test]
@@ -211,7 +215,7 @@ mod tests {
 
     #[test]
     fn a_crashed_atomic_write_leaves_a_directory_that_is_not_fresh() {
-        // A stray `.tmp` means this directory was in use, so it is not a fresh one to stamp.
+        // A stray `.tmp` means the directory was in use, so it must not be stamped as fresh.
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("regions.tmp"), b"partial").expect("write");
         assert!(check_or_init(dir.path(), "data").is_err());

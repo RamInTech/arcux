@@ -1,16 +1,15 @@
-//! arcux-pd — the Placement Driver server: the cluster's TSO, catalog and region router.
+//! arcux-pd: the Placement Driver server (timestamps, catalog and region router).
 //!
-//! Default (a one-node replicated group — it owns the catalog, so it can allocate table ids
-//! and carve regions):
+//! One node (the default, a replicated group of one):
 //!   arcux-pd [--data <dir>] [--listen <addr:port>]
 //!
-//! Replicated 3-node group (PD-on-Raft, Phase 4b++), one command per terminal:
+//! Three-node group on localhost, one command per terminal, where node i listens on 2379+i-1:
 //!   arcux-pd -n 1 --cluster 3
 //!   arcux-pd -n 2 --cluster 3
 //!   arcux-pd -n 3 --cluster 3
-//! `--cluster N` derives a localhost ids-`1..=N` topology (node i listens on base-port+i-1,
-//! base 2379). For real hosts, give the topology explicitly:
-//!   arcux-pd -n 1 --listen 10.0.0.1:2379 --peer 2=http://10.0.0.2:2379 --peer 3=http://10.0.0.3:2379
+//!
+//! Three-node group on real hosts:
+//!   arcux-pd -n 1 --listen 10.0.0.1:2379 --peer 2=10.0.0.2:2379 --peer 3=10.0.0.3:2379
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -18,8 +17,7 @@ use std::net::SocketAddr;
 /// Base port for `--cluster`: node `i` listens on `PD_BASE_PORT + i - 1`.
 const PD_BASE_PORT: u16 = 2379;
 
-/// Print a failure as the sentence it is. Returning the error from `main` would print its
-/// `Debug` form — `Custom { kind: AddrInUse, error: "…" }` — around a message written to be read.
+/// Prints errors with `Display`. Returning them from `main` would print their `Debug` form.
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     match run().await {
@@ -37,8 +35,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut node_id: Option<u64> = None;
     let mut cluster: Option<u64> = None;
     let mut peers: Vec<(u64, String)> = Vec::new();
-    let mut single_process = false;
     let mut replicas = arcux_pd::replicated::DEFAULT_REPLICAS;
+    let mut detector = arcux_pd::raft_server::FailureDetector::default();
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -56,11 +54,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let (id, addr) = spec.split_once('=').ok_or("--peer must be id=address")?;
                 peers.push((id.parse()?, as_uri(addr)));
             }
-            "--single-process" => single_process = true,
             "--replicas" | "-r" => {
                 replicas = args.next().ok_or("--replicas requires a count")?.parse()?;
                 if replicas == 0 {
                     return Err("--replicas must be at least 1".into());
+                }
+            }
+            "--replace-after" => {
+                let secs = args.next().ok_or("--replace-after requires a number of seconds")?.parse()?;
+                detector.lost_after = std::time::Duration::from_secs(secs);
+                if detector.lost_after < detector.down_after {
+                    return Err(format!("--replace-after must be at least {:?}", detector.down_after).into());
                 }
             }
             "--help" | "-h" => {
@@ -71,37 +75,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
-    // Single-process mode, explicitly asked for: a bare TSO + router with no replicated state.
-    // It keeps no region table, so it cannot carve a table's range — `create_table` is refused
-    // there. Kept for the tests that want a PD with no log, not as a way to run a cluster.
-    if single_process {
-        if cluster.is_some() || !peers.is_empty() {
-            return Err("--single-process cannot be combined with --cluster/--peer".into());
-        }
-        let listen = listen.unwrap_or_else(|| format!("127.0.0.1:{PD_BASE_PORT}"));
-        let data_dir = data_dir.unwrap_or_else(|| String::from("./arcux-pd-data"));
-        arcux_pd::format::check_or_init(&data_dir, "PD data")?;
-        arcux_pd::format::claim_identity(&data_dir, "pd", 1)?;
-        let addr: SocketAddr = listen.parse()?;
-        return arcux_pd::server::serve(data_dir, addr).await;
-    }
-
-    // Replicated by default, a group of one unless a topology is given. PD holds the catalog
-    // now, and allocating a table id has to go through a log every replica applies — so the
-    // no-flags PD has to be the one that can do it, or `arcux-pd` followed by `create table`
-    // would fail on the most obvious pair of commands there is.
+    // A bare TSO and router for tests that want a PD with no log. It has no region table, so
+    // `create_table` is refused.
     let id = node_id.unwrap_or(1);
     let (addrs, bind) = topology(id, cluster, listen, peers)?;
-    // Per-node by default, so `-c N` on one host doesn't have three replicas sharing a log.
+    // Per-node by default, so replicas on one host do not share a log.
     let data_dir = data_dir.unwrap_or_else(|| format!("./arcux-pd-n{id}"));
     arcux_pd::format::check_or_init(&data_dir, "PD data")?;
-    // A PD replica's Raft log and votes belong to its id exactly as a data node's do.
+    // A PD replica's Raft log and votes belong to its id, just as a data node's do.
     arcux_pd::format::claim_identity(&data_dir, "pd", id)?;
-    arcux_pd::raft_server::serve(id, addrs, bind, &data_dir, replicas).await
+    arcux_pd::raft_server::serve(id, addrs, bind, &data_dir, replicas, detector).await
 }
 
-/// Build the `{id → PD address}` topology and this node's bind address. `--cluster N` derives a
-/// localhost topology; otherwise the explicit `--peer`s plus this node's `--listen` are used.
+/// Build the `id -> PD address` topology and this node's bind address, from `--cluster N`
+/// (localhost) or from `--peer`s plus `--listen`.
 fn topology(
     id: u64,
     cluster: Option<u64>,
@@ -122,10 +109,8 @@ fn topology(
         let port = PD_BASE_PORT + (id as u16) - 1;
         bind = format!("127.0.0.1:{port}").parse()?;
     } else {
-        // A group of one is the no-flags default, so it must have a default address too —
-        // `arcux-pd` followed by `create table` is the most obvious pair of commands there is.
-        // An explicit topology is the one case that still needs `--listen`: the address a peer
-        // dials is this node's own, and guessing localhost for it would be wrong.
+        // A group of one can default its address. With peers, `--listen` is required because it is
+        // the address they dial, and localhost would be a wrong guess.
         let listen = match listen {
             Some(l) => l,
             None if peers.is_empty() => format!("127.0.0.1:{PD_BASE_PORT}"),
@@ -140,7 +125,7 @@ fn topology(
     Ok((addrs, bind))
 }
 
-/// Prepend `http://` to a bare `host:port` (tonic's `Channel` needs a scheme).
+/// Prepend `http://` to a bare `host:port`; tonic's `Channel` needs a scheme.
 fn as_uri(addr: &str) -> String {
     if addr.starts_with("http://") || addr.starts_with("https://") {
         addr.to_string()
@@ -161,7 +146,7 @@ Replicated 3-node group (PD-on-Raft), one command per terminal:
 
 Flags:
   -d, --data <dir>        data directory for the Raft log.
-                          Default ./arcux-pd-n<id> (./arcux-pd-data with --single-process)
+                          Default ./arcux-pd-n<id>
   -l, --listen <addr>     serving address (host:port); default 127.0.0.1:2379
   -n, --node-id <id>      this node's id (default 1)
   -c, --cluster <N>       derive a localhost N-node topology
@@ -169,17 +154,14 @@ Flags:
   -r, --replicas <N>      voters to grow each data region to (default 3). The first node to
                           join founds a region alone; each later one is added by membership
                           change until N are voters
-      --single-process    a TSO + router with no replicated state. Holds no region table, so
-                          it cannot carve a table: `create table` is refused against it
+      --replace-after <s> seconds a node may be silent before its replicas are rebuilt on a
+                          spare node (default 300). Needs more than --replicas nodes
   -h, --help              show this help";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `arcux-pd` with no flags at all: a group of one on the default port. This is the first
-    /// command in every walkthrough, and it once failed outright — the replicated path was made
-    /// the default without giving it the default address the help already promised.
     #[test]
     fn no_flags_is_a_group_of_one_on_the_default_port() {
         let (addrs, bind) = topology(1, None, None, Vec::new()).expect("no flags must work");
