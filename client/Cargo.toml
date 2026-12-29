@@ -3,7 +3,7 @@ name = "arcux-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "arcux Phase 2: async gRPC client SDK."
+description = "Async gRPC client SDK."
 
 [lib]
 name = "arcux_client"
@@ -13,4 +13,3 @@ path = "src/lib.rs"
 arcux-rpc = { path = "../rpc" }
 tokio.workspace = true
 tonic.workspace = true
-prost.workspace = true

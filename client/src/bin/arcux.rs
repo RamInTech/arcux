@@ -1,16 +1,11 @@
-//! `arcux` — an interactive shell for a running `arcux-server`.
-//!
-//! Launching it prints the banner and drops you at a prompt; each line is one command
-//! (`put`/`get`/`delete`/`scan`/…) sent to the server over the same async [`Client`] SDK
-//! the `cli` example uses. State lives in the server, so you can read here what another
-//! terminal wrote.
-//!
-//! Connection: `$ARCUX_ADDR` (default `http://127.0.0.1:50051`). Set `$ARCUX_PD` to a PD
-//! endpoint to connect region-aware (routed per key) instead of direct single-node.
+//! `arcux`: an interactive shell for a running `arcux-server`.
 //!
 //!   cargo run -p arcux-client --bin arcux
-//!   # or install it so `arcux` works anywhere:
-//!   cargo install --path client && arcux
+//!   cargo install --path client && arcux     # or install it
+//!
+//! Connects to `$ARCUX_ADDR` (default `http://127.0.0.1:50051`). `$ARCUX_PD` routes each key
+//! through PD. `$ARCUX_CLUSTER`, or a comma-separated `$ARCUX_ADDR`, follows the leader across
+//! nodes and takes precedence over PD.
 
 use std::io::{self, Write};
 use std::time::Duration;
@@ -36,8 +31,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pd = std::env::var("ARCUX_PD").ok();
     let endpoints = resolve_endpoints();
 
-    // > 1 endpoint (a cluster list or ARCUX_CLUSTER) ⇒ leader-following; else single node
-    // (or PD-routed if ARCUX_PD is set).
     let (mut client, mode) = if endpoints.len() > 1 {
         (Client::connect_cluster(endpoints.clone())?, format!("cluster of {} nodes, following the leader", endpoints.len()))
     } else if let Some(pd_uri) = &pd {
@@ -48,17 +41,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     print_banner(&endpoints, &mode);
 
-    // In cluster mode, remember which node the client is routing to, so we can note when it
-    // switches (a CP failover, or just a new AP coordinator). Deliberately node-neutral: the
-    // client is leader-following but can't tell whether any given key is CP or AP, so it must
-    // not claim the node it lands on is a "leader".
+    // Remember the current node so a switch can be announced. Don't call it a "leader": for an AP
+    // key it is just a coordinator, and the client can't tell which kind a key is.
     let mut last_node = client.current_endpoint();
     if let Some(l) = &last_node {
         println!("  {DIM}routing via {l}{RESET}\n");
     }
 
-    // The `use`-selected default table (§ dispatch) — lets put/get/delete drop the <table>
-    // argument once a table's been selected for the session, instead of repeating it every line.
+    // The table chosen with `use`, for commands that omit `<table>`.
     let mut current_table: Option<String> = None;
 
     let stdin = io::stdin();
@@ -68,7 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         io::stdout().flush().ok();
 
         line.clear();
-        // EOF (Ctrl-D) returns 0 bytes read — exit the shell cleanly.
+        // 0 bytes read is EOF (Ctrl-D).
         if stdin.read_line(&mut line)? == 0 {
             println!();
             break;
@@ -76,7 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let args = tokenize(&line);
         let Some(cmd) = args.first().map(String::as_str) else {
-            continue; // blank line
+            continue;
         };
 
         match cmd {
@@ -114,9 +104,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             },
             _ => {
-                // Only note a node switch on success — a failed op may have rotated the routing
-                // index (e.g. cycling through unreachable nodes), and announcing it would be
-                // misleading right after "can't reach any server".
+                // Announce a switch only on success. A failed command may just have cycled through
+                // unreachable nodes.
                 if run_command(&mut client, &args, &current_table).await {
                     announce_node_change(&client, &mut last_node);
                 } else {
@@ -130,15 +119,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Run one command, waiting out a mid-election window: in cluster mode a `NoLeader` result is
-/// transient (the cluster is picking a new leader), so retry with a short backoff before giving
-/// up. Any other error is reported immediately. Returns `true` iff the command succeeded.
+/// Run one command and print any error. `NoLeader` usually means an election is in progress, so it
+/// is retried for about 10s. Returns whether the command succeeded.
 async fn run_command(client: &mut Client, args: &[String], table: &Option<String>) -> bool {
     let mut announced = false;
     for _ in 0..40 {
         match dispatch(client, args, table).await {
             Ok(()) => return true,
-            // Nodes are up but leaderless (a CP mid-election): wait it out and retry.
             Err(e) if is_no_leader(e.as_ref()) => {
                 if !announced {
                     eprintln!("{DIM}· no leader right now — waiting for the cluster to elect one…{RESET}");
@@ -146,8 +133,7 @@ async fn run_command(client: &mut Client, args: &[String], table: &Option<String
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            // Not a single node answered — the servers themselves are down. There's no election
-            // to wait out, so say so plainly and stop rather than spinning on "no leader".
+            // No node answered, so there is no election to wait for.
             Err(e) if is_unreachable(e.as_ref()) => {
                 eprintln!("{DIM}error:{RESET} can't reach any arcux server — is the cluster running?");
                 return false;
@@ -162,18 +148,15 @@ async fn run_command(client: &mut Client, args: &[String], table: &Option<String
     false
 }
 
-/// True if the boxed error is a transient `NoLeader` (cluster mid-election).
 fn is_no_leader(e: &(dyn std::error::Error + 'static)) -> bool {
     matches!(e.downcast_ref::<ClientError>(), Some(ClientError::NoLeader))
 }
 
-/// True if the boxed error is `Unreachable` (no configured node could be contacted).
 fn is_unreachable(e: &(dyn std::error::Error + 'static)) -> bool {
     matches!(e.downcast_ref::<ClientError>(), Some(ClientError::Unreachable))
 }
 
-/// After a successful op, if the node the client routes to changed, say so — node-neutral, since
-/// it could be a CP failover *or* just a different AP coordinator (the client can't tell which).
+/// Say so if the client now routes to a different node.
 fn announce_node_change(client: &Client, last: &mut Option<String>) {
     let now = client.current_endpoint();
     if now.is_some() && now != *last {
@@ -184,11 +167,10 @@ fn announce_node_change(client: &Client, last: &mut Option<String>) {
     }
 }
 
-/// The node endpoints to talk to, from the environment:
-/// - `ARCUX_CLUSTER=N` (+ optional `ARCUX_BASE_PORT`, default 50060) ⇒ a localhost cluster of
-///   ids `1..=N` on `base+i` (mirrors the server's `-c N`);
-/// - else `ARCUX_ADDR` split on commas (one or many);
-/// - else the single default `http://127.0.0.1:50051`.
+/// The node endpoints, from the first of these that is set:
+/// - `ARCUX_CLUSTER=N`: localhost nodes `1..=N` on port `ARCUX_BASE_PORT + i` (base default 50060);
+/// - `ARCUX_ADDR`, split on commas;
+/// - `http://127.0.0.1:50051`.
 fn resolve_endpoints() -> Vec<String> {
     if let Ok(n) = std::env::var("ARCUX_CLUSTER") {
         if let Ok(n) = n.parse::<u64>() {
@@ -203,12 +185,9 @@ fn resolve_endpoints() -> Vec<String> {
     addr.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
-/// Run one KV command; returns an error (printed, not fatal) rather than exiting the shell.
-///
-/// `table` is the `use`-selected session default (see `main`'s `"use"` arm). put/get/delete/scan
-/// accept a table either explicit (`put <table> <key> <value>`, unchanged) or omitted — omitted
-/// resolves to `use`'s selection if any, else the built-in `default` table (always CP),
-/// per `default_table` below. The two forms never collide because they differ in arg count.
+/// Run one command. `table` is the `use` selection, for commands that omit `<table>`. Forms are
+/// told apart by argument count, so `get` with a `read_ts` needs an explicit table, and a bounded
+/// `scan` always uses the selected one.
 async fn dispatch(
     client: &mut Client,
     args: &[String],
@@ -238,10 +217,6 @@ async fn dispatch(
             let ts = client.delete(default_table(table), key.as_bytes().to_vec()).await?;
             println!("OK  {DIM}commit_ts {ts}{RESET}");
         }
-        // A bare `scan` scans the selected table, or `default` when none is selected. It used to
-        // need a selection: the untabled namespace had no contiguous range to scan, because other
-        // tables carved it into pieces. `default` is an ordinary table now, so there is nothing
-        // left to refuse.
         ["scan"] => print_pairs(client.scan(default_table(table), vec![], vec![], 0).await?),
         ["scan", table_arg] => print_pairs(client.scan(table_arg.to_string(), vec![], vec![], 0).await?),
         ["scan", start, end] => {
@@ -266,10 +241,6 @@ async fn dispatch(
     Ok(())
 }
 
-/// Resolve the table for an argument-omitted put/get/delete/scan: the `use`-selected table, or
-/// the built-in `default` table if none was selected. Never errors — the beginner-mode contract
-/// is that omitting <table> "just works" with zero setup.
-/// Parse a `create table`'s regime argument — matches `arcux-server --table`'s parser.
 fn parse_regime(s: &str) -> Result<Regime, String> {
     match s.to_ascii_lowercase().as_str() {
         "cp" => Ok(Regime::Cp),
@@ -278,6 +249,7 @@ fn parse_regime(s: &str) -> Result<Regime, String> {
     }
 }
 
+/// The `use` selection, or the built-in `default` table.
 fn default_table(table: &Option<String>) -> String {
     table.clone().unwrap_or_else(|| "default".to_string())
 }
@@ -324,7 +296,6 @@ notes:
     );
 }
 
-/// Print a fetched value as UTF-8 (or raw bytes), or `<none>`.
 fn print_value(v: Option<Vec<u8>>) {
     match v {
         Some(bytes) => println!("{}", render(&bytes)),
@@ -343,9 +314,6 @@ fn print_pairs(pairs: Vec<(Vec<u8>, Vec<u8>)>) {
     println!("{DIM}{} row(s){RESET}", pairs.len());
 }
 
-/// Print every table with its id and regime. `default` (id 0) is a real table now, so it is a
-/// row like any other — the listing is never empty, and the footer names it as where a command
-/// with no `<table>` goes.
 fn print_tables(tables: Vec<(u32, String, Regime)>) {
     let width = tables.iter().map(|(_, n, _)| n.chars().count()).max().unwrap_or(4).max(4);
     println!("  {BOLD}{:>3}  {:<width$}  REGIME{RESET}", "ID", "NAME", width = width);
@@ -359,7 +327,7 @@ fn print_tables(tables: Vec<(u32, String, Regime)>) {
     );
 }
 
-/// Render bytes as UTF-8 if valid, else as a byte-array debug string.
+/// UTF-8 if valid, else a byte-array debug string.
 fn render(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(s) => s.to_string(),
@@ -367,8 +335,7 @@ fn render(bytes: &[u8]) -> String {
     }
 }
 
-/// Split a line into tokens on whitespace, honouring `"double quotes"` so a value can
-/// contain spaces (`put k "a b c"` → ["put", "k", "a b c"]).
+/// Split on whitespace. Double quotes group a value with spaces: `put k "a b c"`.
 fn tokenize(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -376,7 +343,7 @@ fn tokenize(line: &str) -> Vec<String> {
     let mut has_token = false;
     for ch in line.chars() {
         match ch {
-            '"' => has_token = true, // toggle handled below without emitting the quote
+            '"' => has_token = true, // marks a token even if empty; in_quote is toggled below
             c if c.is_whitespace() && !in_quote => {
                 if has_token {
                     out.push(std::mem::take(&mut cur));
