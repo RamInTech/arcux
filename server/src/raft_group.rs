@@ -1,179 +1,161 @@
-//! `RaftGroup` — drives one [`RaftNode`] over the real `tonic` transport.
+//! `RaftGroup` drives one [`RaftNode`] over the `tonic` transport.
 //!
-//! The core is a synchronous, single-threaded state machine that `fsync`s inside its
-//! [`Storage`](arcux_raft::Storage) calls, so it must not run on the tokio reactor. This
-//! module wraps it as an **actor**: a dedicated OS thread owns the node and serializes
-//! every interaction through one command channel —
+//! The core is synchronous and fsyncs inside its [`Storage`](arcux_raft::Storage) calls, so it must
+//! not run on the tokio reactor. A dedicated OS thread (the actor) owns the node and handles one
+//! command at a time:
 //!
-//! - a **ticker** task sends `Tick` at the heartbeat cadence;
-//! - inbound `RequestVote`/`AppendEntries` RPCs arrive as `StepReply` (step + return the
-//!   node's reply message as the RPC response);
-//! - the **sender** task drains the node's outbound messages, ships each to its peer's
-//!   `RaftService`, and feeds the response back in as a `Step`;
-//! - committed entries are drained and **applied** to the engine (`WriteBatch::decode` →
-//!   `Engine::write`), idempotent across restart because each batch writes MVCC-versioned
-//!   keys (re-applying rewrites identical bytes);
-//! - a leader `propose` parks a one-shot until that index commits (or the node loses
-//!   leadership, which fails it with `NotLeader`).
+//! - the **ticker** task sends `Tick` once per heartbeat period;
+//! - inbound RPCs arrive as `StepReply`, and the node's reply becomes the RPC response;
+//! - the **sender** task ships outbound messages to peers and feeds responses back as `Step`;
+//! - committed entries go to the [`ApplyFn`]. They can be applied again after a restart, so
+//!   applying must be idempotent;
+//! - a `propose` waits until its entry applies, or resolves as `Undetermined`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc as smpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arcux_engine::Error;
-use arcux_raft::{ConfChange, Config, EntryType, Message, MessageBody, RaftNode, Role};
-use arcux_rpc::raft;
-use arcux_rpc::raft::raft_service_client::RaftServiceClient;
-use tonic::transport::Channel;
-
-use crate::raft_transport as xport;
+use arcux_pd::raft_wire::{self, is_response};
+use arcux_raft::{ConfChange, Config, EntryType, Message, MessageBody, RaftNode, Role, Storage as _};
 use arcux_raft_wal::WalStorage;
+use arcux_rpc::raft;
 
-/// Applies a committed entry's bytes to the state machine, returning the engine outcome.
-/// The leader's proposer sees this result (a Percolator conflict surfaces here as `Err`);
-/// followers apply and ignore it.
+use crate::memlock::InFlightGuard;
+
+/// Applies a committed entry's bytes to the state machine. The leader's proposer gets the result,
+/// so a Percolator conflict surfaces here as `Err`; followers ignore it.
 pub type ApplyFn = Arc<dyn Fn(&[u8]) -> Result<(), Error> + Send + Sync>;
 
-/// Captures this region's committed state as opaque snapshot bytes (the driver's log
-/// compaction handoff — serialized latest-value-per-key from `Engine::scan`).
-pub type SnapshotFn = Arc<dyn Fn() -> Vec<u8> + Send + Sync>;
+/// Captures this region's committed state as opaque snapshot bytes, for log compaction. The state
+/// must be durable on return, because the log that could rebuild it is then discarded.
+pub type SnapshotFn = Arc<dyn Fn() -> Result<Vec<u8>, Error> + Send + Sync>;
 
-/// Loads snapshot bytes produced by a [`SnapshotFn`] back into the region's engine state
-/// (used when this replica installs a leader's `InstallSnapshot`).
+/// Loads bytes from a [`SnapshotFn`] into the engine when this replica installs a snapshot.
 pub type RestoreFn = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
-/// How many applied entries may accumulate above the last snapshot before the driver
-/// compacts. A blunt log-length trigger (size-/time-based policy is deferred).
+/// Fewest applied entries above the last snapshot before the log is compacted. The entries must
+/// also outweigh that snapshot: each snapshot copies the whole region, so a fixed count alone would
+/// make every write slower as the region grows.
 const COMPACT_THRESHOLD: u64 = 64;
 
-/// How many ticks a leader may sit with parked-but-uncommittable writes before we log that
-/// it's stalled for lack of a follower majority. Comfortably longer than a heartbeat (so a
-/// healthy commit never trips it) but short enough to explain a hang quickly (~0.5s at the
-/// default 30ms tick).
+/// Most commands taken off the queue while proposals wait to be appended together, which also
+/// bounds the batch and the wait.
+const MAX_BATCH: usize = 64;
+
+/// Ticks a leader may hold uncommittable writes before we log a stall (~0.5s at the default 30ms
+/// tick). Longer than a heartbeat, so a healthy commit never trips it.
 const STALL_LOG_TICKS: u32 = 15;
 
-/// Deadlines on the peer-to-peer Raft channel. A frozen peer — stopped, in a long GC pause, on a
-/// stalled disk — accepts the connection and never answers, and the sender spawns a task per
-/// message: without a deadline each one waits forever, one per tick per region, and they only
-/// accumulate. A Raft RPC that has not answered within this is not going to be useful anyway; the
-/// next heartbeat carries the same state.
-const RAFT_RPC_TIMEOUT: Duration = Duration::from_secs(1);
-const RAFT_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// How long a proposal may sit appended-but-uncommitted before its caller is told the outcome
-/// is unknown. Long enough that a slow-but-live majority still commits (fsync spikes reach
-/// hundreds of ms), short enough that no client waits on a partition that is not healing. Before
-/// this, a write on a leader cut off from its majority hung for as long as the partition lasted
-/// — nearly three minutes in a live test.
+/// How long a proposal may stay uncommitted before its caller is told `Undetermined`. Long enough
+/// for a slow majority (fsync spikes reach hundreds of ms) to commit.
 const PROPOSAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Outcome of a leader `propose`.
 #[derive(Debug)]
 pub enum ProposeResult {
-    /// The entry committed (a majority persisted it) and applied, with the apply result.
+    /// The entry committed on a majority and was applied here, with this result.
     Applied(Result<(), Error>),
-    /// This node is not the leader; `leader_hint` is its best guess at who is. The entry was
-    /// **never appended**, so nothing can come of it — the caller may retry elsewhere freely.
+    /// This node is not the leader; `leader_hint` is its best guess at who is. The entry was never
+    /// appended, so the caller may safely retry elsewhere.
     NotLeader { leader_hint: Option<u64> },
-    /// The entry was appended to this leader's log but never confirmed committed here — the
-    /// leader stepped down, or [`PROPOSAL_TIMEOUT`] passed. It may still commit under a new
-    /// leader, or be discarded with the old one: the outcome is genuinely unknown, and saying
-    /// "not leader, try again" would invite a caller to apply it twice.
+    /// The entry was appended but not confirmed: the leader stepped down, or [`PROPOSAL_TIMEOUT`]
+    /// passed. It may still commit, so a blind retry could apply it twice.
     Undetermined,
 }
 
-/// A read waiting for this leader to prove it still leads: the index it must have applied, once
-/// the core confirms it.
+/// Reads waiting for this leader to prove it still leads. They arrived together and share one proof.
 struct PendingRead {
-    tx: tokio::sync::oneshot::Sender<ReadResult>,
-    /// Set when the core confirms; the read is answered once `last_applied` reaches it.
+    txs: Vec<tokio::sync::oneshot::Sender<ReadResult>>,
+    /// Set once leadership is confirmed. The reads are answered when `last_applied` reaches it.
     index: Option<u64>,
+}
+
+impl PendingRead {
+    fn fail(self, leader_hint: Option<u64>) {
+        for tx in self.txs {
+            let _ = tx.send(ReadResult::NotLeader { leader_hint });
+        }
+    }
 }
 
 /// Outcome of [`RaftGroup::read_index`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReadResult {
-    /// This leader is confirmed current: everything committed before the read arrived is
-    /// applied locally, so reading local state now is linearizable.
+    /// Leadership is confirmed and everything committed before the read arrived is applied here, so
+    /// a local read is linearizable.
     Ready,
-    /// Not the leader (or leadership was lost while confirming) — route to `leader_hint`.
+    /// Not the leader, or leadership was lost while confirming. Route to `leader_hint`.
     NotLeader { leader_hint: Option<u64> },
 }
 
 /// Commands serialized to the actor thread that owns the node.
 enum Cmd {
     Tick,
-    /// A response fed back by the sender (no reply expected).
+    /// A peer's response, fed back by the sender.
     Step(Message),
-    /// An inbound RPC: step it, then return the node's single reply message.
+    /// An inbound RPC: step it, then return the node's reply.
     StepReply(Message, tokio::sync::oneshot::Sender<Option<Message>>),
-    /// Leader-only: append a command, parking `tx` until it commits or we step down.
-    Propose(Vec<u8>, tokio::sync::oneshot::Sender<ProposeResult>),
-    /// Leader-only: append a single-server membership change, parking `tx` until it commits.
+    /// Leader only: append a command and answer once it applies. The guard, if any, is held until
+    /// the entry is settled, even if the caller stops waiting.
+    Propose(Vec<u8>, Option<InFlightGuard>, tokio::sync::oneshot::Sender<ProposeResult>),
+    /// Leader only: append a single-server membership change.
     ProposeConf(ConfChange, tokio::sync::oneshot::Sender<ProposeResult>),
-    /// Leader-only: confirm this node still leads before a read is served from local state.
+    /// Leader only: confirm leadership before a local read.
     ReadIndex(tokio::sync::oneshot::Sender<ReadResult>),
-    /// Leader-only: hand leadership to a caught-up voter (fire-and-forget; the target's
-    /// election deposes this leader). `tx` reports whether the transfer was accepted.
+    /// Leader only: hand leadership to a voter. Reports whether the transfer was accepted, not
+    /// whether it finished.
     TransferLeader(u64, tokio::sync::oneshot::Sender<bool>),
-    /// Stop the actor (and, by cascade, the ticker + sender) — used to take a node down.
-    Stop,
+    /// Stop the actor, which also ends the ticker and sender. Answers, if asked to, once the log is
+    /// closed.
+    Stop(Option<tokio::sync::oneshot::Sender<()>>),
 }
 
-/// Observable, lock-protected snapshot of the node's role/leader (read without messaging
-/// the actor — the hot path for routing decisions).
+/// The node's last published state, readable without messaging the actor.
 #[derive(Clone)]
 struct Observable {
     role: Role,
     leader_id: Option<u64>,
-    /// The group's current voter set (derived from the log; changes on a committed membership
-    /// change). Lets the routing/PD layer observe the replica set.
+    /// Current voters. A membership change takes effect when appended, not when committed.
     voters: Vec<u64>,
-    /// The group's current non-voting learners (Phase 4b++ rest) — replicas catching up
-    /// toward promotion.
+    /// Non-voting replicas that are catching up.
     learners: Vec<u64>,
-    /// Leader-only replication progress: `peer id → (match_index, leader last_log_index)`.
-    /// `match == last` ⇒ the peer holds the whole log — the promotion gate the repair driver
-    /// polls before turning a learner into a voter. Empty on non-leaders.
+    /// `peer id → (match_index, leader last_log_index)`; empty on non-leaders. When the two are
+    /// equal the peer holds the whole log and may be promoted.
     progress: BTreeMap<u64, (u64, u64)>,
+    /// Members that have missed several heartbeats in a row; empty on non-leaders.
+    silent: Vec<u64>,
+    last_log_index: u64,
+    /// The log index `voters` is committed as of; 0 while a membership change is uncommitted.
+    voters_index: u64,
 }
 
-/// A handle to a running Raft group. Cheap to clone (shares the command channel + the
-/// observable state).
+/// A cheap-to-clone handle to a running Raft group.
 #[derive(Clone)]
 pub struct RaftGroup {
     id: u64,
     cmd_tx: smpsc::Sender<Cmd>,
     obs: Arc<Mutex<Observable>>,
-    /// Peer id → transport client, shared with the sender. Interior-mutable so a replica
-    /// added at runtime (re-replication onto a fresh node) becomes reachable without
-    /// restarting the group — see [`RaftGroup::add_peer`].
-    clients: Arc<Mutex<HashMap<u64, RaftServiceClient<Channel>>>>,
+    peers: raft_wire::Peers,
 }
 
 /// Configuration to [`start`] a group.
 pub struct GroupOptions {
-    /// The group's id — the region id this group replicates. Stamped on every outbound RPC
-    /// so the receiving node routes it to the matching group (MultiRaft multiplexing).
+    /// The region id this group replicates. Sent on every RPC so the receiver can route it.
     pub group_id: u64,
-    /// This node's id (its identity within the group's `voters`; the same across all of the
-    /// node's groups).
+    /// This node's id, the same in all of its groups.
     pub id: u64,
-    /// All voting members (including `id`).
+    /// All voting members, including `id`.
     pub voters: Vec<u64>,
-    /// Peer id → serving address (excludes `id`); where to ship outbound messages.
+    /// Peer id → serving address, excluding `id`.
     pub peers: HashMap<u64, String>,
-    /// Durable log/term/vote for this replica.
     pub storage: WalStorage,
-    /// Applies each committed entry to the state machine (decode + execute), returning the
-    /// engine outcome for the proposer.
     pub apply: ApplyFn,
-    /// Captures the region's committed state for log compaction (drives `InstallSnapshot`).
     pub snapshot: SnapshotFn,
-    /// Loads an installed snapshot's bytes back into the engine.
     pub restore: RestoreFn,
-    /// Logical tick period (one heartbeat per tick; election timeout is ~10–20 ticks).
+    /// Logical tick period: one heartbeat per tick, election timeout 10–20 ticks.
     pub tick: Duration,
 }
 
@@ -186,19 +168,16 @@ impl RaftGroup {
         self.obs.lock().unwrap().leader_id
     }
 
-    /// The group's current voter set (its replica ids), as last observed by the actor.
     pub fn voters(&self) -> Vec<u64> {
         self.obs.lock().unwrap().voters.clone()
     }
 
-    /// The group's current non-voting learners, as last observed by the actor.
     pub fn learners(&self) -> Vec<u64> {
         self.obs.lock().unwrap().learners.clone()
     }
 
-    /// Whether `peer` currently holds this leader's entire log (`match == last`) — the gate
-    /// the repair driver polls before promoting a learner. `false` on a non-leader (only the
-    /// leader tracks progress) or for an unknown peer.
+    /// Whether `peer` holds this leader's entire log, which makes a learner safe to promote.
+    /// `false` on a non-leader or for an unknown peer.
     pub fn peer_caught_up(&self, peer: u64) -> bool {
         self.obs
             .lock()
@@ -208,31 +187,33 @@ impl RaftGroup {
             .is_some_and(|(matched, last)| matched >= last)
     }
 
-    /// Make `peer` (at `address`) reachable from this group's transport — the runtime
-    /// counterpart of the static `peers` map in [`GroupOptions`], used when re-replication
-    /// adds a replica on a node the group was never configured with. Idempotent.
-    pub fn add_peer(&self, peer: u64, address: &str) {
-        match Channel::from_shared(address.to_string()) {
-            Ok(ep) => {
-                self.clients
-                    .lock()
-                    .unwrap()
-                    .entry(peer)
-                    .or_insert_with(|| {
-                        RaftServiceClient::new(
-                            ep.connect_timeout(RAFT_CONNECT_TIMEOUT)
-                                .timeout(RAFT_RPC_TIMEOUT)
-                                .connect_lazy(),
-                        )
-                    });
-            }
-            Err(e) => eprintln!("raft: bad peer address {address}: {e}"),
-        }
+    /// Whether this leader has stopped hearing from `peer`. `false` on a non-leader.
+    pub fn peer_silent(&self, peer: u64) -> bool {
+        self.obs.lock().unwrap().silent.contains(&peer)
     }
 
-    /// Hand leadership to `target` (a caught-up voter). Returns `true` if the transfer was
-    /// accepted (the actual handoff completes asynchronously via the target's election);
-    /// `false` if this node isn't the leader or the target isn't an eligible voter.
+    pub fn last_log_index(&self) -> u64 {
+        self.obs.lock().unwrap().last_log_index
+    }
+
+    /// The voters, sorted, and the log index they are committed as of (0 if they are not), when this
+    /// node leads. `None` otherwise: a follower may hold a change that never commits.
+    pub fn led_voters(&self) -> Option<(Vec<u64>, u64)> {
+        let obs = self.obs.lock().unwrap();
+        let mut voters = obs.voters.clone();
+        voters.sort_unstable();
+        (obs.role == Role::Leader).then_some((voters, obs.voters_index))
+    }
+
+    /// Make `peer` reachable at `address`, for a replica that was added or has moved since the group
+    /// started.
+    pub fn add_peer(&self, peer: u64, address: &str) {
+        raft_wire::set_peer(&self.peers, peer, address);
+    }
+
+    /// Hand leadership to `target`. `true` means the transfer was accepted; it completes later,
+    /// through the target's election. `false` means this node isn't the leader or `target` isn't
+    /// another voter.
     pub async fn transfer_leadership(&self, target: u64) -> bool {
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self.cmd_tx.send(Cmd::TransferLeader(target, tx)).is_err() {
@@ -241,23 +222,27 @@ impl RaftGroup {
         rx.await.unwrap_or(false)
     }
 
-    /// Propose a command (an encoded [`WriteBatch`]) and await its commit. Returns
-    /// `NotLeader` immediately if this node isn't the leader.
+    /// Propose an encoded [`Command`](crate::raft_cmd::Command) and wait for it to apply.
     pub async fn propose(&self, data: Vec<u8>) -> ProposeResult {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        if self.cmd_tx.send(Cmd::Propose(data, tx)).is_err() {
-            return ProposeResult::NotLeader { leader_hint: None };
-        }
-        rx.await.unwrap_or(ProposeResult::NotLeader { leader_hint: None })
+        self.propose_guarded(data, None).await
     }
 
-    /// Confirm that this node may serve a linearizable read right now: it is the leader, a
-    /// majority has acknowledged a heartbeat sent after this call, and everything committed
-    /// before the read arrived has been applied here.
+    /// Like [`propose`](Self::propose), keeping `guard` until the entry has applied or can no longer
+    /// apply. The caller may give up earlier: its client can disconnect or its deadline can pass.
+    pub async fn propose_guarded(&self, data: Vec<u8>, guard: Option<InFlightGuard>) -> ProposeResult {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.cmd_tx.send(Cmd::Propose(data, guard, tx)).is_err() {
+            return ProposeResult::NotLeader { leader_hint: None };
+        }
+        // No answer means the actor stopped, maybe after appending the entry.
+        rx.await.unwrap_or(ProposeResult::Undetermined)
+    }
+
+    /// Confirm that a linearizable read may be served from local state now. Waits for a majority to
+    /// acknowledge a heartbeat sent after this call, and for prior commits to apply here.
     ///
-    /// Reads used to be served by any node that believed it led and had applied its election
-    /// no-op. A leader cut off from the cluster believes that indefinitely, and answered with
-    /// state the rest had already moved past.
+    /// [`is_leader`](Self::is_leader) is not enough: a leader cut off from the cluster still
+    /// believes it leads and would serve stale data.
     pub async fn read_index(&self) -> ReadResult {
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self.cmd_tx.send(Cmd::ReadIndex(tx)).is_err() {
@@ -266,64 +251,60 @@ impl RaftGroup {
         rx.await.unwrap_or(ReadResult::NotLeader { leader_hint: None })
     }
 
-    /// Propose a single-server membership change (leader only) and await its commit. Adds or
-    /// removes one voter; the newly-added replica catches up via append/snapshot afterwards.
+    /// Propose a single-server membership change and wait for it to commit. A new replica catches
+    /// up afterwards. `NotLeader` is also returned when the leader refuses the change, for example
+    /// because another one is in flight.
     pub async fn propose_conf_change(&self, cc: ConfChange) -> ProposeResult {
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self.cmd_tx.send(Cmd::ProposeConf(cc, tx)).is_err() {
             return ProposeResult::NotLeader { leader_hint: None };
         }
-        rx.await.unwrap_or(ProposeResult::NotLeader { leader_hint: None })
+        // No answer means the actor stopped, maybe after appending the entry.
+        rx.await.unwrap_or(ProposeResult::Undetermined)
     }
 
-    /// Serve an inbound `RequestVote` RPC.
     pub async fn handle_request_vote(
         &self,
         req: raft::RequestVoteRequest,
     ) -> raft::RequestVoteResponse {
-        let msg = xport::vote_request_to_msg(&req, self.id);
-        xport::vote_response(self.step_reply(msg).await.as_ref())
+        let msg = raft_wire::vote_request_to_msg(&req, self.id);
+        raft_wire::vote_response(self.step_reply(msg).await.as_ref())
     }
 
-    /// Serve an inbound `AppendEntries` RPC.
     pub async fn handle_append_entries(
         &self,
         req: raft::AppendEntriesRequest,
     ) -> raft::AppendEntriesResponse {
-        let msg = xport::append_request_to_msg(&req, self.id);
-        xport::append_response(self.step_reply(msg).await.as_ref())
+        let msg = raft_wire::append_request_to_msg(&req, self.id);
+        raft_wire::append_response(self.step_reply(msg).await.as_ref())
     }
 
-    /// Serve an inbound `InstallSnapshot` RPC.
     pub async fn handle_install_snapshot(
         &self,
         req: raft::InstallSnapshotRequest,
     ) -> raft::InstallSnapshotResponse {
-        let msg = xport::install_snapshot_request_to_msg(&req, self.id);
-        xport::install_snapshot_response(self.step_reply(msg).await.as_ref())
+        let msg = raft_wire::install_snapshot_request_to_msg(&req, self.id);
+        raft_wire::install_snapshot_response(self.step_reply(msg).await.as_ref())
     }
 
-    /// Campaign **now**, skipping the randomized election timeout.
+    /// Campaign now, skipping the election timeout.
     ///
-    /// For a freshly founded region that wait buys nothing — there is no prior term, no data, and
-    /// no competing candidate — but it costs 300–600ms before the region can serve its first
-    /// write. Reuses the `TimeoutNow` path built for leadership transfer by stepping one at
-    /// ourselves; the core ignores it if this replica is a learner or the term is stale, so it is
-    /// safe to call unconditionally.
+    /// A newly founded region has no competing candidate, so waiting would only delay its first
+    /// write by 300–600ms. This steps a `TimeoutNow` at term 0, which the core ignores if this
+    /// replica is a learner or has already seen a term. It is therefore always safe to call.
     pub async fn campaign(&self) {
         let msg = Message {
             from: self.id,
             to: self.id,
             term: 0,
-            body: arcux_raft::MessageBody::TimeoutNow,
+            body: MessageBody::TimeoutNow,
         };
         let _ = self.step_reply(msg).await;
     }
 
-    /// Serve an inbound `TimeoutNow` RPC (leadership transfer): step it in — this node
-    /// campaigns immediately. Fire-and-forget; the RequestVotes flow through the sender.
+    /// Serve an inbound `TimeoutNow` (leadership transfer): this node campaigns immediately.
     pub async fn handle_timeout_now(&self, req: raft::TimeoutNowRequest) {
-        let msg = xport::timeout_now_request_to_msg(&req, self.id);
+        let msg = raft_wire::timeout_now_request_to_msg(&req, self.id);
         let _ = self.step_reply(msg).await;
     }
 
@@ -335,17 +316,22 @@ impl RaftGroup {
         rx.await.ok().flatten()
     }
 
-    /// Stop the group: the actor breaks its loop, which drops the outbound channel (ending
-    /// the sender) and orphans the command channel (ending the ticker). Used to take a node
-    /// down — without it, a "killed" node keeps heartbeating peers and suppresses the
-    /// re-election that should follow.
+    /// Stop the group: its actor, ticker and sender. Without this a "killed" node keeps sending
+    /// heartbeats and suppresses the re-election that should follow.
     pub fn shutdown(&self) {
-        let _ = self.cmd_tx.send(Cmd::Stop);
+        let _ = self.cmd_tx.send(Cmd::Stop(None));
+    }
+
+    /// Stop the group and wait until its log is closed, so that it can be opened again.
+    pub async fn stop(&self) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.cmd_tx.send(Cmd::Stop(Some(tx))).is_ok() {
+            let _ = rx.await;
+        }
     }
 }
 
-/// Start the actor thread, ticker, and sender, returning a handle. Must be called within a
-/// tokio runtime (it spawns the ticker/sender tasks).
+/// Start the actor thread, ticker and sender. Must be called within a tokio runtime.
 pub fn start(opts: GroupOptions) -> RaftGroup {
     let (cmd_tx, cmd_rx) = smpsc::channel::<Cmd>();
     let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
@@ -355,452 +341,519 @@ pub fn start(opts: GroupOptions) -> RaftGroup {
         voters: Vec::new(),
         learners: Vec::new(),
         progress: BTreeMap::new(),
+        silent: Vec::new(),
+        // Not known until the actor publishes.
+        last_log_index: u64::MAX,
+        voters_index: 0,
     }));
 
-    // Pre-build lazy clients for each peer (connect_lazy does no I/O until first call).
-    // Shared with the group handle so re-replication can add peers at runtime.
-    let mut initial: HashMap<u64, RaftServiceClient<Channel>> = HashMap::new();
-    for (peer, addr) in &opts.peers {
-        match Channel::from_shared(addr.clone()) {
-            Ok(ep) => {
-                initial.insert(
-                    *peer,
-                    RaftServiceClient::new(
-                        ep.connect_timeout(RAFT_CONNECT_TIMEOUT)
-                            .timeout(RAFT_RPC_TIMEOUT)
-                            .connect_lazy(),
-                    ),
-                );
-            }
-            Err(e) => eprintln!("raft: bad peer address {addr}: {e}"),
-        }
+    let peers = raft_wire::Peers::default();
+    for (peer, address) in &opts.peers {
+        raft_wire::set_peer(&peers, *peer, address);
     }
-    let clients = Arc::new(Mutex::new(initial));
 
-    // The actor thread owns the node (blocking fsync lives here, off the reactor).
+    let tick_queued = raft_wire::TickQueued::default();
+    // The actor thread owns the node, so its blocking fsyncs stay off the reactor.
     let node = RaftNode::new(Config::new(opts.id, opts.voters), opts.storage);
-    let apply = opts.apply;
-    let snapshot = opts.snapshot;
-    let restore = opts.restore;
-    let obs_actor = obs.clone();
-    let group_id = opts.group_id;
-    let self_id = opts.id;
-    let tick_ms = opts.tick.as_millis().max(1);
+    let actor = Actor {
+        log: StateLog::new(opts.group_id, opts.id, &node),
+        node,
+        apply: opts.apply,
+        snapshot: opts.snapshot,
+        restore: opts.restore,
+        out_tx,
+        tick_queued: tick_queued.clone(),
+        obs: obs.clone(),
+        deadline_ticks: (PROPOSAL_TIMEOUT.as_millis() / opts.tick.as_millis().max(1)) as u32,
+        pending: BTreeMap::new(),
+        reads: BTreeMap::new(),
+        next_read_ctx: 0,
+        was_leader: false,
+        snapshot_bytes: 0,
+        applied_bytes: 0,
+    };
     std::thread::Builder::new()
         .name(format!("raft-{}", opts.id))
-        .spawn(move || {
-            run_actor(
-                node,
-                group_id,
-                self_id,
-                apply,
-                snapshot,
-                restore,
-                cmd_rx,
-                out_tx,
-                obs_actor,
-                tick_ms,
-            )
-        })
+        .spawn(move || actor.run(cmd_rx))
         .expect("spawn raft actor thread");
 
-    // Ticker: drive the logical clock. Stops when the actor is gone (send fails).
+    // Ticker: stops when the actor is gone (send fails).
     let tick_tx = cmd_tx.clone();
-    let tick = opts.tick;
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(tick);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            interval.tick().await;
-            if tick_tx.send(Cmd::Tick).is_err() {
-                break;
-            }
-        }
-    });
+    tokio::spawn(raft_wire::run_ticker(opts.tick, tick_queued, move || tick_tx.send(Cmd::Tick).is_ok()));
 
-    // Sender: ship outbound messages to peers, feed responses back in.
     let feedback = cmd_tx.clone();
-    tokio::spawn(run_sender(group_id, self_id, clients.clone(), out_rx, feedback));
+    tokio::spawn(raft_wire::run_sender(opts.group_id, peers.clone(), out_rx, move |reply| {
+        let _ = feedback.send(Cmd::Step(reply));
+    }));
 
-    RaftGroup { id: opts.id, cmd_tx, obs, clients }
+    RaftGroup { id: opts.id, cmd_tx, obs, peers }
 }
 
-/// The actor loop: own the node, process one command at a time, then drain its effects
-/// (outbound messages, committed entries) and publish observable state.
-/// Print a one-line Raft state transition for an operator watching the terminal: e.g. a node
-/// starting an election (CANDIDATE), winning it (LEADER), or stepping down to follow another
-/// node (FOLLOWER) — always with the election `term`, the unit of Raft's logical clock.
-fn log_raft_transition(region: u64, node: u64, role: Role, term: u64, leader: Option<u64>) {
-    let line = match role {
-        Role::Candidate => format!("CANDIDATE — started an election for term {term}"),
-        Role::Leader => format!("LEADER    — won term {term}, now serving writes"),
-        Role::Follower => match leader {
-            Some(l) => format!("FOLLOWER  — following node {l} in term {term}"),
-            None => format!("FOLLOWER  — term {term}, no leader yet"),
-        },
-    };
-    eprintln!("[raft region {region}] node {node}: {line}");
+/// A proposal in the log, waiting to apply.
+struct Parked {
+    /// `None` once the caller was told `Undetermined`.
+    tx: Option<tokio::sync::oneshot::Sender<ProposeResult>>,
+    ticks: u32,
+    guard: Option<InFlightGuard>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_actor(
-    mut node: RaftNode<WalStorage>,
-    group_id: u64,
-    self_id: u64,
+impl Parked {
+    fn new(tx: tokio::sync::oneshot::Sender<ProposeResult>, guard: Option<InFlightGuard>) -> Parked {
+        Parked { tx: Some(tx), ticks: 0, guard }
+    }
+
+    fn answer(&mut self, result: ProposeResult) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(result);
+        }
+    }
+}
+
+/// Owns the node. Runs one command at a time, then handles its effects.
+struct Actor {
+    node: RaftNode<WalStorage>,
     apply: ApplyFn,
     snapshot: SnapshotFn,
     restore: RestoreFn,
-    cmd_rx: smpsc::Receiver<Cmd>,
     out_tx: tokio::sync::mpsc::UnboundedSender<Message>,
+    tick_queued: raft_wire::TickQueued,
     obs: Arc<Mutex<Observable>>,
-    // The ticker period, so the proposal deadline can be counted in ticks.
-    tick_ms: u128,
-) {
-    // Pending leader proposals: log index → (waiter, ticks parked).
-    let mut pending: BTreeMap<u64, (tokio::sync::oneshot::Sender<ProposeResult>, u32)> =
-        BTreeMap::new();
-    // Reads waiting on a leadership confirmation, by the ctx handed to the core.
-    let mut reads: BTreeMap<u64, PendingRead> = BTreeMap::new();
-    let mut next_read_ctx = 0u64;
-    // Tracks leadership so we can commit a no-op on each election (see below).
-    let mut was_leader = false;
-    // Last Raft state we logged, so we announce only genuine transitions (election activity).
-    let (mut last_role, mut last_term, mut last_leader) =
-        (node.role(), node.current_term(), node.leader_id());
-    // The last (term, vote) we logged. Keyed on the *term* too, not just the target: a node can
-    // grant its vote to the same candidate across consecutive terms (a re-campaign after a split
-    // vote), and each of those is a distinct vote worth logging even though the target is unchanged.
-    let mut last_vote = (node.current_term(), node.voted_for());
-    // Votes this node has already tallied as a candidate, so we log each newly-arrived one.
-    let mut last_votes: std::collections::BTreeSet<u64> = node.votes().into_iter().collect();
-    // Leader-stall detection: consecutive ticks a leader has held uncommittable parked writes,
-    // and whether we've already logged the current stall (so we announce it just once).
-    let mut stall_ticks = 0u32;
-    let mut stall_logged = false;
+    /// [`PROPOSAL_TIMEOUT`] in ticks. Deadlines count ticks, not messages.
+    deadline_ticks: u32,
+    /// By log index.
+    pending: BTreeMap<u64, Parked>,
+    /// Reads awaiting leadership confirmation, by the ctx handed to the core.
+    reads: BTreeMap<u64, PendingRead>,
+    next_read_ctx: u64,
+    was_leader: bool,
+    /// Bytes in the last snapshot, and in the entries applied since. They decide when to compact.
+    snapshot_bytes: usize,
+    applied_bytes: usize,
+    log: StateLog,
+}
 
-    while let Ok(cmd) = cmd_rx.recv() {
-        // A StepReply expects exactly one reply message (addressed back to `from`).
-        let mut reply: Option<(u64, tokio::sync::oneshot::Sender<Option<Message>>)> = None;
-        // Only advance the stall clock on real time passing (a tick), not on every message.
-        let ticked = matches!(cmd, Cmd::Tick);
+impl Drop for Actor {
+    /// A group whose actor has stopped, or panicked on a disk failure, must not look like a leader.
+    fn drop(&mut self) {
+        if let Ok(mut obs) = self.obs.lock() {
+            obs.role = Role::Follower;
+            obs.leader_id = None;
+        }
+    }
+}
 
-        match cmd {
-            Cmd::Tick => node.tick(),
-            Cmd::Step(m) => node.step(m),
-            Cmd::StepReply(m, tx) => {
-                let from = m.from;
-                node.step(m);
-                reply = Some((from, tx));
+impl Actor {
+    fn run(mut self, cmd_rx: smpsc::Receiver<Cmd>) {
+        // The engine may lag the snapshot (a crash before `restore`) or be ahead of it. Start from
+        // exactly the snapshot, so replaying the log gives the same result as the first time.
+        if let Some(snap) = self.node.storage().snapshot() {
+            (self.restore)(&snap.data);
+            self.snapshot_bytes = snap.data.len();
+        }
+        // Proposals waiting to be appended together, reads waiting to share one confirmation round,
+        // and commands taken since the first of them.
+        let (mut batch, mut waiters) = (Vec::new(), Vec::new());
+        let mut read_batch = Vec::new();
+        let mut drained = 0;
+
+        loop {
+            // With any of those waiting, first empty the queue: more may join them, and other
+            // commands are cheap next to an fsync or a round trip. `None` means start them now.
+            let waiting = !(batch.is_empty() && read_batch.is_empty());
+            let cmd = if !waiting {
+                match cmd_rx.recv() {
+                    Ok(cmd) => Some(cmd),
+                    Err(_) => break,
+                }
+            } else if drained < MAX_BATCH {
+                cmd_rx.try_recv().ok()
+            } else {
+                None
+            };
+            // Set for a StepReply: the peer to answer and the channel to answer on.
+            let mut reply = None;
+            let ticked = matches!(cmd, Some(Cmd::Tick));
+
+            if waiting {
+                drained += 1;
             }
-            Cmd::ReadIndex(tx) => {
-                next_read_ctx += 1;
-                let ctx = next_read_ctx;
-                match node.read_index(ctx) {
-                    Ok(()) => {
-                        reads.insert(ctx, PendingRead { tx, index: None });
-                    }
-                    Err(_) => {
-                        let _ = tx.send(ReadResult::NotLeader { leader_hint: node.leader_id() });
-                    }
+            match cmd {
+                Some(Cmd::Tick) => {
+                    self.tick_queued.store(false, Ordering::Release);
+                    self.node.tick();
                 }
-            }
-            Cmd::Propose(data, tx) => match node.propose(data) {
-                Ok(index) => {
-                    pending.insert(index, (tx, 0));
+                Some(Cmd::Step(m)) => self.node.step(m),
+                Some(Cmd::StepReply(m, tx)) => {
+                    reply = Some((m.from, tx));
+                    self.node.step(m);
                 }
-                Err(_) => {
-                    let _ = tx.send(ProposeResult::NotLeader { leader_hint: node.leader_id() });
-                }
-            },
-            Cmd::ProposeConf(cc, tx) => match node.propose_conf_change(cc) {
-                Ok(index) => {
-                    pending.insert(index, (tx, 0));
-                }
-                Err(_) => {
-                    let _ = tx.send(ProposeResult::NotLeader { leader_hint: node.leader_id() });
-                }
-            },
-            Cmd::TransferLeader(target, tx) => {
-                let accepted = node.transfer_leadership(target).is_ok();
-                if accepted {
-                    eprintln!(
-                        "[raft region {group_id}] node {self_id}: transferring leadership to node {target}"
-                    );
-                }
-                let _ = tx.send(accepted);
-            }
-            Cmd::Stop => break,
-        }
-
-        // On winning an election, append a no-op in the new term. Raft only advances
-        // `commit_index` to entries of the leader's *current* term (the Figure-8 rule), so
-        // until the new leader commits something of its own, prior committed entries — though
-        // safely in its log — aren't re-marked committed and thus aren't applied to its
-        // engine. The no-op carries the commit point past them, so a read right after a
-        // failover sees every acknowledged write. (Empty data ⇒ a no-op on apply.)
-        if node.role() == Role::Leader && !was_leader {
-            let _ = node.propose(Vec::new());
-        }
-        was_leader = node.role() == Role::Leader;
-
-        // Log election activity *before* the role transition, so within the step that a
-        // candidate receives its winning vote you read "received vote (2/2)" then "LEADER won".
-
-        // This node granting its vote to *another* node (a follower backing a candidate); a
-        // candidate voting for itself is already implied by the CANDIDATE transition below.
-        let vote = (node.current_term(), node.voted_for());
-        if vote != last_vote {
-            if let (term, Some(cand)) = vote {
-                if cand != self_id {
-                    eprintln!(
-                        "[raft region {group_id}] node {self_id}: voted for node {cand} in term {term}"
-                    );
-                }
-            }
-            last_vote = vote;
-        }
-
-        // Candidate side: each newly-received vote + the running tally toward a majority. No
-        // role guard — the winning vote flips the node to Leader in the same step, and votes
-        // only ever grow during an active campaign (a new election clears the set first).
-        let votes: std::collections::BTreeSet<u64> = node.votes().into_iter().collect();
-        let majority = node.voters().len() / 2 + 1;
-        for granter in votes.difference(&last_votes).filter(|g| **g != self_id) {
-            eprintln!(
-                "[raft region {group_id}] node {self_id}: received vote from node {granter} ({}/{} for term {})",
-                votes.len(),
-                majority,
-                node.current_term()
-            );
-        }
-        last_votes = votes;
-
-        // Announce the resulting Raft state transition: who's the candidate, who won, the term,
-        // and who each node is following.
-        let (role, term, leader) = (node.role(), node.current_term(), node.leader_id());
-        if (role, term, leader) != (last_role, last_term, last_leader) {
-            log_raft_transition(group_id, self_id, role, term, leader);
-            last_role = role;
-            last_term = term;
-            last_leader = leader;
-        }
-
-        // Route outbound messages: the one reply (if any) back to the awaiting RPC, the
-        // rest to the sender.
-        for m in node.take_messages() {
-            if let Some((from, _)) = &reply {
-                if m.to == *from && is_response(&m.body) {
-                    let (_, tx) = reply.take().unwrap();
-                    let _ = tx.send(Some(m));
+                Some(Cmd::ReadIndex(tx)) => {
+                    read_batch.push(tx);
                     continue;
                 }
+                Some(Cmd::Propose(data, guard, tx)) => {
+                    batch.push(data);
+                    waiters.push(Parked::new(tx, guard));
+                    continue;
+                }
+                None => {
+                    drained = 0;
+                    self.start_reads(std::mem::take(&mut read_batch));
+                    self.append(std::mem::take(&mut batch), std::mem::take(&mut waiters));
+                }
+                Some(Cmd::ProposeConf(cc, tx)) => {
+                    let mut parked = Parked::new(tx, None);
+                    match self.node.propose_conf_change(cc) {
+                        Ok(index) => {
+                            self.pending.insert(index, parked);
+                        }
+                        Err(_) => parked.answer(self.not_leader()),
+                    }
+                }
+                Some(Cmd::TransferLeader(target, tx)) => {
+                    let accepted = self.node.transfer_leadership(target).is_ok();
+                    if accepted {
+                        self.log.say(format_args!("transferring leadership to node {target}"));
+                    }
+                    let _ = tx.send(accepted);
+                }
+                Some(Cmd::Stop(done)) => {
+                    drop(self);
+                    if let Some(tx) = done {
+                        let _ = tx.send(());
+                    }
+                    return;
+                }
             }
-            let _ = out_tx.send(m);
-        }
-        if let Some((_, tx)) = reply.take() {
-            let _ = tx.send(None); // no reply was produced (shouldn't happen)
-        }
 
-        // A snapshot the leader installed on us supersedes the log below its index — load its
-        // state into the engine before applying anything above it.
-        if let Some((_idx, data)) = node.take_snapshot() {
-            restore(&data);
-        }
+            // A new leader appends an empty no-op. Raft only commits by counting entries of the
+            // current term (the Figure-8 rule), so earlier entries stay unapplied until this one
+            // commits. Without it, a read right after failover could miss acknowledged writes.
+            let is_leader = self.node.is_leader();
+            if is_leader && !self.was_leader {
+                let _ = self.node.propose(Vec::new());
+            }
+            self.was_leader = is_leader;
 
-        // Apply newly-committed entries in order; answer each one's parked proposer (if we
-        // are the leader that proposed it) with the apply outcome.
-        for e in node.take_committed() {
-            // A config-change entry's membership effect was already applied by the core; the
-            // state machine has nothing to run for it (its `data` is a ConfChange, not a
-            // command), so skip the apply closure and report success to the proposer.
-            let outcome = if e.entry_type == EntryType::ConfChange {
-                Ok(())
-            } else {
-                apply(&e.data)
-            };
-            if let Some((tx, _)) = pending.remove(&e.index) {
-                let _ = tx.send(ProposeResult::Applied(outcome));
+            self.log.transitions(&self.node);
+            self.send_messages(reply);
+            // The messages are on their way, so this fsync overlaps with the followers' own.
+            self.node.sync();
+            self.apply_committed();
+            self.maybe_compact();
+            self.answer_reads();
+            self.settle_pending(ticked);
+            if ticked {
+                let waiting = self.pending.values().any(|p| p.tx.is_some());
+                self.log.stall(&self.node, waiting);
+            }
+            self.publish();
+        }
+    }
+
+    fn not_leader(&self) -> ProposeResult {
+        ProposeResult::NotLeader { leader_hint: self.node.leader_id() }
+    }
+
+    fn start_reads(&mut self, txs: Vec<tokio::sync::oneshot::Sender<ReadResult>>) {
+        if txs.is_empty() {
+            return;
+        }
+        let read = PendingRead { txs, index: None };
+        self.next_read_ctx += 1;
+        if self.node.read_index(self.next_read_ctx).is_ok() {
+            self.reads.insert(self.next_read_ctx, read);
+        } else {
+            read.fail(self.node.leader_id());
+        }
+    }
+
+    fn append(&mut self, batch: Vec<Vec<u8>>, waiters: Vec<Parked>) {
+        if batch.is_empty() {
+            return;
+        }
+        match self.node.propose_batch(batch) {
+            Ok(first) => self.pending.extend((first..).zip(waiters)),
+            Err(_) => {
+                for mut parked in waiters {
+                    parked.answer(self.not_leader());
+                }
             }
         }
+    }
 
-        // Bound the log: once enough entries have accumulated above the last snapshot,
-        // capture the region's committed state and compact everything at/below the applied
-        // point. Every replica does this independently to cap its own log; only a leader ever
-        // *ships* the resulting snapshot (to a follower it can no longer back-fill by append).
-        if node.last_applied() + 1 >= node.first_index() + COMPACT_THRESHOLD {
-            let index = node.last_applied();
-            let bytes = snapshot();
-            node.compact(index, bytes);
+    /// Send the node's messages. The reply, if one is wanted, goes back to the waiting RPC.
+    fn send_messages(&mut self, mut reply: Option<(u64, tokio::sync::oneshot::Sender<Option<Message>>)>) {
+        for m in self.node.take_messages() {
+            match reply.take_if(|(from, _)| m.to == *from && is_response(&m.body)) {
+                Some((_, tx)) => {
+                    let _ = tx.send(Some(m));
+                }
+                None => {
+                    let _ = self.out_tx.send(m);
+                }
+            }
         }
+        if let Some((_, tx)) = reply {
+            let _ = tx.send(None); // the core produced no reply
+        }
+    }
 
-        // Confirmed reads: the core has proved this node still leads. Answer each once the
-        // index it was confirmed at has actually been applied here.
-        for (ctx, index) in node.take_read_states() {
-            if let Some(read) = reads.get_mut(&ctx) {
+    /// Apply committed entries in order and answer their proposers.
+    ///
+    /// Panics if the engine fails. Skipping the entry would leave this replica different from the
+    /// others; stopping lets one of them take over, and a restart replays it.
+    fn apply_committed(&mut self) {
+        // An installed snapshot replaces the log below its index, so load it before the entries
+        // above it.
+        if let Some((_index, data)) = self.node.take_snapshot() {
+            (self.restore)(&data);
+            (self.snapshot_bytes, self.applied_bytes) = (data.len(), 0);
+        }
+        for e in self.node.take_committed() {
+            self.applied_bytes += e.data.len();
+            // The core already applied a membership change, and its `data` is not a command.
+            let outcome =
+                if e.entry_type == EntryType::ConfChange { Ok(()) } else { (self.apply)(&e.data) };
+            if let Err(e @ (Error::Io(_) | Error::Corruption(_))) = &outcome {
+                self.log.say(format_args!("stopping: a committed entry could not be applied: {e}"));
+                panic!("apply failed: {e}");
+            }
+            if let Some(mut parked) = self.pending.remove(&e.index) {
+                parked.answer(ProposeResult::Applied(outcome));
+            }
+        }
+    }
+
+    /// Compact once enough entries sit above the last snapshot. Every replica does this for its own
+    /// log; only a leader ships the snapshot, to a follower too far behind to append to.
+    ///
+    /// The first entry is a leader's no-op, and is compacted at once. A restart then always begins
+    /// from a snapshot, because replaying onto newer state can take a different path: a prewrite
+    /// that once met a lock may no longer find it.
+    fn maybe_compact(&mut self) {
+        let index = self.node.last_applied();
+        let entries = (index + 1).saturating_sub(self.node.first_index());
+        let first = self.node.first_index() == 1 && entries > 0;
+        if !first && (entries < COMPACT_THRESHOLD || self.applied_bytes < self.snapshot_bytes) {
+            return;
+        }
+        match (self.snapshot)() {
+            Ok(bytes) => {
+                (self.snapshot_bytes, self.applied_bytes) = (bytes.len(), 0);
+                self.node.compact(index, bytes);
+            }
+            Err(e) => self.log.say(format_args!("snapshot failed, keeping the log: {e}")),
+        }
+    }
+
+    /// Answer each confirmed read once its index has been applied here.
+    fn answer_reads(&mut self) {
+        for (ctx, index) in self.node.take_read_states() {
+            if let Some(read) = self.reads.get_mut(&ctx) {
                 read.index = Some(index);
             }
         }
-        let applied = node.last_applied();
-        reads.retain(|_, read| match read.index {
+        let applied = self.node.last_applied();
+        self.reads.retain(|_, read| match read.index {
             Some(index) if index <= applied => {
-                let tx = std::mem::replace(&mut read.tx, tokio::sync::oneshot::channel().0);
-                let _ = tx.send(ReadResult::Ready);
+                for tx in read.txs.drain(..) {
+                    let _ = tx.send(ReadResult::Ready);
+                }
                 false
             }
             _ => true,
         });
-
-        // If we've lost leadership, fail any still-parked proposal and any waiting read. A
-        // parked proposal is **undetermined**, not `NotLeader`: its entry is already in this
-        // log and may yet commit under the next leader, so telling the caller to retry
-        // elsewhere would invite the same write twice.
-        let role = node.role();
-        if role != Role::Leader && (!pending.is_empty() || !reads.is_empty()) {
-            let hint = node.leader_id();
-            for (_, (tx, _)) in std::mem::take(&mut pending) {
-                let _ = tx.send(ProposeResult::Undetermined);
-            }
-            for (_, read) in std::mem::take(&mut reads) {
-                let _ = read.tx.send(ReadResult::NotLeader { leader_hint: hint });
+        if !self.node.is_leader() {
+            for (_, read) in std::mem::take(&mut self.reads) {
+                read.fail(self.node.leader_id());
             }
         }
+    }
 
-        // A write parked past the deadline: still uncommitted, still this node's leadership as
-        // far as it knows. The caller is told the outcome is unknown rather than left waiting on
-        // a partition that may not heal.
-        if ticked && !pending.is_empty() {
-            let ticks = PROPOSAL_TIMEOUT.as_millis() / tick_ms.max(1);
-            let mut expired = Vec::new();
-            for (index, (_, parked)) in pending.iter_mut() {
-                *parked += 1;
-                if u128::from(*parked) >= ticks {
-                    expired.push(*index);
-                }
-            }
-            for index in expired {
-                if let Some((tx, _)) = pending.remove(&index) {
-                    let _ = tx.send(ProposeResult::Undetermined);
-                }
+    /// Release proposers who can no longer count on an answer: leadership was lost, or the deadline
+    /// passed. They get `Undetermined`, not `NotLeader`, because the entry is in the log and may
+    /// still commit. For the same reason its guard stays until the entry applies or is replaced.
+    fn settle_pending(&mut self, ticked: bool) {
+        let is_leader = self.node.is_leader();
+        for parked in self.pending.values_mut() {
+            parked.ticks += u32::from(ticked);
+            if !is_leader || parked.ticks >= self.deadline_ticks {
+                parked.answer(ProposeResult::Undetermined);
             }
         }
+        let live = self.node.last_applied() + 1..=self.node.last_log_index();
+        self.pending.retain(|index, p| p.tx.is_some() || (p.guard.is_some() && live.contains(index)));
+    }
 
-        // Leader-without-majority: a leader appends a write to its own log, but `commit_index`
-        // can only advance once a *majority* of voters persist it. If the other replicas are
-        // down, parked proposals sit uncommitted forever and the write hangs (correct CP
-        // behaviour — no split-brain). Detect that state and log it once, so an operator
-        // watching sees *why* writes stopped landing, and log again when a majority returns.
-        if ticked {
-            let uncommitted = node.last_log_index().saturating_sub(node.commit_index());
-            let stalled = role == Role::Leader && !pending.is_empty() && uncommitted > 0;
-            if stalled {
-                stall_ticks += 1;
-                if stall_ticks >= STALL_LOG_TICKS && !stall_logged {
-                    let voters = node.voters().len();
-                    eprintln!(
-                        "[raft region {group_id}] node {self_id}: LEADER cannot commit — waiting for majority ({} of {voters} voters needed; {uncommitted} write(s) parked in term {})",
-                        voters / 2 + 1,
-                        node.current_term(),
-                    );
-                    stall_logged = true;
-                }
-            } else {
-                if stall_logged {
-                    eprintln!(
-                        "[raft region {group_id}] node {self_id}: majority restored — committing parked writes"
-                    );
-                }
-                stall_ticks = 0;
-                stall_logged = false;
-            }
-        }
-
-        // Publish per-peer replication progress (leader only) — the repair driver reads it
-        // to decide when a catching-up learner is safe to promote.
+    fn publish(&self) {
+        // Replication progress decides when a learner may be promoted.
         let mut progress = BTreeMap::new();
-        if role == Role::Leader {
-            for p in node.voters().iter().chain(node.learners().iter()) {
-                if let Some(pr) = node.progress(*p) {
+        let mut silent = Vec::new();
+        if self.node.is_leader() {
+            for p in self.node.voters().iter().chain(self.node.learners().iter()) {
+                if let Some(pr) = self.node.progress(*p) {
                     progress.insert(*p, pr);
                 }
+                if self.node.is_silent(*p) {
+                    silent.push(*p);
+                }
             }
         }
-        *obs.lock().unwrap() = Observable {
-            role,
-            leader_id: node.leader_id(),
-            voters: node.voters().to_vec(),
-            learners: node.learners().to_vec(),
+        *self.obs.lock().unwrap() = Observable {
+            role: self.node.role(),
+            leader_id: self.node.leader_id(),
+            voters: self.node.voters().to_vec(),
+            learners: self.node.learners().to_vec(),
             progress,
+            silent,
+            last_log_index: self.node.last_log_index(),
+            voters_index: if self.node.conf_committed() { self.node.commit_index() } else { 0 },
         };
     }
 }
 
-/// Ship each outbound message to its peer and feed the response back as a `Step`. Each RPC
-/// runs in its own task so one slow/dead peer never blocks the others; the core tolerates
-/// the resulting reordering/duplication.
-async fn run_sender(
+/// Prints elections and stalls for an operator watching the terminal. It remembers what it last
+/// printed, so only changes are announced.
+struct StateLog {
     group_id: u64,
     self_id: u64,
-    clients: Arc<Mutex<HashMap<u64, RaftServiceClient<Channel>>>>,
-    mut out_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
-    feedback: smpsc::Sender<Cmd>,
-) {
-    while let Some(m) = out_rx.recv().await {
-        let Some(client) = clients.lock().unwrap().get(&m.to).cloned() else { continue };
-        let peer = m.to;
-        let feedback = feedback.clone();
-        tokio::spawn(async move {
-            let mut client = client;
-            match &m.body {
-                MessageBody::RequestVote { .. } => {
-                    if let Ok(resp) = client.request_vote(xport::vote_request(&m, group_id)).await {
-                        let reply = xport::vote_response_to_msg(&resp.into_inner(), peer, self_id);
-                        let _ = feedback.send(Cmd::Step(reply));
-                    }
-                }
-                MessageBody::AppendEntries { .. } => {
-                    if let Ok(resp) = client.append_entries(xport::append_request(&m, group_id)).await {
-                        // Server-streaming: the first message is the follower's reply.
-                        if let Ok(Some(r)) = resp.into_inner().message().await {
-                            let reply = xport::append_response_to_msg(&r, peer, self_id);
-                            let _ = feedback.send(Cmd::Step(reply));
-                        }
-                    }
-                }
-                MessageBody::InstallSnapshot { last_included_index, .. } => {
-                    // The ack carries only `term`; the follower is caught up to exactly the
-                    // index we shipped, so we re-attach it as its match_index.
-                    let sent = *last_included_index;
-                    if let Ok(resp) =
-                        client.install_snapshot(xport::install_snapshot_request(&m, group_id)).await
-                    {
-                        let reply = xport::install_snapshot_response_to_msg(
-                            &resp.into_inner(),
-                            peer,
-                            self_id,
-                            sent,
-                        );
-                        let _ = feedback.send(Cmd::Step(reply));
-                    }
-                }
-                MessageBody::TimeoutNow => {
-                    // Leadership transfer is fire-and-forget: no reply to feed back — the
-                    // target's election (a higher-term RequestVote) is the visible effect.
-                    let _ = client.timeout_now(xport::timeout_now_request(&m, group_id)).await;
-                }
-                // Responses are returned by the RPC above, never shipped outbound.
-                MessageBody::RequestVoteResp { .. }
-                | MessageBody::AppendEntriesResp { .. }
-                | MessageBody::InstallSnapshotResp { .. } => {}
+    state: (Role, u64, Option<u64>),
+    /// The term matters: voting for the same candidate in a later term is a new vote.
+    vote: (u64, Option<u64>),
+    votes: BTreeSet<u64>,
+    stall_ticks: u32,
+    stalled: bool,
+}
+
+impl StateLog {
+    fn new(group_id: u64, self_id: u64, node: &RaftNode<WalStorage>) -> StateLog {
+        StateLog {
+            group_id,
+            self_id,
+            state: (node.role(), node.current_term(), node.leader_id()),
+            vote: (node.current_term(), node.voted_for()),
+            votes: node.votes().into_iter().collect(),
+            stall_ticks: 0,
+            stalled: false,
+        }
+    }
+
+    fn say(&self, what: std::fmt::Arguments) {
+        eprintln!("[raft region {}] node {}: {what}", self.group_id, self.self_id);
+    }
+
+    fn transitions(&mut self, node: &RaftNode<WalStorage>) {
+        let term = node.current_term();
+        // Votes come before the role, so "received vote (2/2)" precedes "LEADER". A vote for itself
+        // is already implied by the CANDIDATE line.
+        let vote = (term, node.voted_for());
+        if vote != self.vote {
+            if let Some(candidate) = vote.1.filter(|c| *c != self.self_id) {
+                self.say(format_args!("voted for node {candidate} in term {term}"));
             }
-        });
+            self.vote = vote;
+        }
+        // There is no role check, because the winning vote makes this node Leader in the same step.
+        let votes: BTreeSet<u64> = node.votes().into_iter().collect();
+        if votes != self.votes {
+            let majority = node.voters().len() / 2 + 1;
+            for granter in votes.difference(&self.votes).filter(|g| **g != self.self_id) {
+                let count = votes.len();
+                self.say(format_args!(
+                    "received vote from node {granter} ({count}/{majority} for term {term})"
+                ));
+            }
+            self.votes = votes;
+        }
+
+        let state = (node.role(), term, node.leader_id());
+        if state != self.state {
+            match state {
+                (Role::Candidate, ..) => {
+                    self.say(format_args!("CANDIDATE — started an election for term {term}"))
+                }
+                (Role::Leader, ..) => {
+                    self.say(format_args!("LEADER    — won term {term}, now serving writes"))
+                }
+                (Role::Follower, _, Some(l)) => {
+                    self.say(format_args!("FOLLOWER  — following node {l} in term {term}"))
+                }
+                (Role::Follower, _, None) => {
+                    self.say(format_args!("FOLLOWER  — term {term}, no leader yet"))
+                }
+            }
+            self.state = state;
+        }
+    }
+
+    /// Without a majority, a leader's writes stay uncommitted and callers wait. Log that once, and
+    /// again when the majority returns. Called once per tick.
+    fn stall(&mut self, node: &RaftNode<WalStorage>, callers_waiting: bool) {
+        let uncommitted = node.last_log_index().saturating_sub(node.commit_index());
+        if node.is_leader() && callers_waiting && uncommitted > 0 {
+            self.stall_ticks += 1;
+            if self.stall_ticks >= STALL_LOG_TICKS && !self.stalled {
+                let voters = node.voters().len();
+                self.say(format_args!(
+                    "LEADER cannot commit — waiting for majority ({} of {voters} voters needed; \
+                     {uncommitted} write(s) parked in term {})",
+                    voters / 2 + 1,
+                    node.current_term(),
+                ));
+                self.stalled = true;
+            }
+            return;
+        }
+        if self.stalled {
+            self.say(format_args!("majority restored — committing parked writes"));
+        }
+        self.stall_ticks = 0;
+        self.stalled = false;
     }
 }
 
-fn is_response(b: &MessageBody) -> bool {
-    matches!(
-        b,
-        MessageBody::RequestVoteResp { .. }
-            | MessageBody::AppendEntriesResp { .. }
-            | MessageBody::InstallSnapshotResp { .. }
-    )
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memlock::InFlight;
+
+    /// A write whose client gives up is still in the log. Reads must keep waiting for it, or a
+    /// transaction could miss it and then overwrite it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abandoned_write_still_blocks_reads_until_it_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (release, gate) = smpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let group = start(GroupOptions {
+            group_id: 1,
+            id: 1,
+            voters: vec![1],
+            peers: HashMap::new(),
+            storage: WalStorage::open(dir.path()).unwrap(),
+            // The leader's no-op is empty; hold back the write itself.
+            apply: Arc::new(move |data| {
+                if !data.is_empty() {
+                    let _ = gate.lock().unwrap().recv();
+                }
+                Ok(())
+            }),
+            snapshot: Arc::new(|| Ok(Vec::new())),
+            restore: Arc::new(|_| {}),
+            tick: Duration::from_millis(10),
+        });
+        group.campaign().await;
+        assert_eq!(group.read_index().await, ReadResult::Ready);
+
+        let in_flight = InFlight::new();
+        let guard = in_flight.register(b"k".to_vec(), 5);
+        let write = group.propose_guarded(b"write".to_vec(), Some(guard));
+        assert!(tokio::time::timeout(Duration::from_millis(100), write).await.is_err(), "gave up");
+        assert!(in_flight.blocks_read(b"k", b"l", 9), "not applied yet");
+
+        release.send(()).unwrap();
+        assert_eq!(group.read_index().await, ReadResult::Ready);
+        assert!(!in_flight.blocks_read(b"k", b"l", 9), "applied");
+        group.shutdown();
+    }
 }

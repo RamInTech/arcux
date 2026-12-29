@@ -1,35 +1,25 @@
-//! The replicated command model — what a Raft log entry carries.
+//! The replicated command model: what a Raft log entry carries.
 //!
-//! Phase 4b replicated only a pre-built committed `WriteBatch` (autocommit). Phase 4b+
-//! replicates the **Percolator step itself** so the conflict-check runs at *apply* time,
-//! deterministically on every replica (they all apply the same log prefix against identical
-//! state). A log entry is therefore one of:
+//! An entry carries the Percolator step itself, not its result. The conflict check runs at apply
+//! time, and every replica reaches the same answer because all apply the same log in order.
 //!
-//! - [`Command::Autocommit`] — the 4b fast path: a finished single-key write, applied as-is;
-//! - [`Command::Prewrite`] — conflict-check + lock + stage the value (the first Percolator
-//!   phase), run via [`arcux_engine::Transaction::prewrite`] at apply;
-//! - [`Command::Commit`] — write the commit record + drop the lock (the second phase), run
-//!   via [`arcux_engine::Transaction::commit`] at apply.
-//!
-//! An empty entry (the election no-op) decodes to nothing and applies to nothing.
+//! An empty entry (the election no-op) is not a command; the apply function skips it.
 
 use arcux_engine::encoding::{get_length_prefixed, put_length_prefixed};
 use arcux_engine::{Mutation, Value, WriteBatch};
 
-/// A command carried by one Raft log entry.
 pub enum Command {
-    /// A finished single-key write (autocommit): the committed `WriteBatch` applied directly.
+    /// The fast path: an already committed single-key write, applied as is.
     Autocommit(WriteBatch),
-    /// Percolator phase 1: prewrite every mutation (primary first) at `start_ts`.
+    /// Percolator phase 1: conflict-check, lock and stage every mutation at `start_ts`. `primary`
+    /// may live in another region.
     Prewrite { mutations: Vec<Mutation>, primary: Vec<u8>, start_ts: u64, ttl: u64 },
-    /// Percolator phase 2: commit the transaction at `commit_ts` (allocated by the leader,
-    /// so every replica commits at the same timestamp).
+    /// Percolator phase 2: write the commit records and drop the locks. The leader picks
+    /// `commit_ts` so every replica commits at the same timestamp.
     Commit { primary: Vec<u8>, keys: Vec<Vec<u8>>, start_ts: u64, commit_ts: u64 },
-    /// Percolator lock resolution (Phase 5, cross-region): roll each key **forward** to
-    /// `commit_ts` (when `commit_ts > 0`) or **back** (when `commit_ts == 0`). Conditional per
-    /// key — only a lock still owned by `start_ts` is touched — so it is idempotent on replay.
-    /// One command drives cross-region secondary finalization, reader-driven roll-forward/back,
-    /// and expired-primary lock GC, each applied in the key's **own** region's log.
+    /// Resolve locks: roll each key forward to `commit_ts`, or back if `commit_ts == 0`. Only
+    /// touches locks still owned by `start_ts`, so replay is safe. Runs in the log of the keys' own
+    /// region.
     Resolve { keys: Vec<Vec<u8>>, start_ts: u64, commit_ts: u64 },
 }
 
@@ -144,8 +134,7 @@ mod tests {
     use super::*;
     use arcux_engine::Cf;
 
-    /// Round-trip via re-encode (the engine `Mutation`/`WriteBatch` don't impl `PartialEq`
-    /// uniformly, so compare the encodings).
+    /// Compares encodings, because the engine types don't all implement `PartialEq`.
     fn assert_round_trips(cmd: Command) {
         let bytes = cmd.encode();
         let decoded = Command::decode(&bytes).expect("decode");
@@ -187,7 +176,7 @@ mod tests {
             start_ts: 42,
             commit_ts: 50,
         });
-        // Rollback form (commit_ts == 0).
+        // Rollback form.
         assert_round_trips(Command::Resolve { keys: vec![b"x".to_vec()], start_ts: 7, commit_ts: 0 });
     }
 

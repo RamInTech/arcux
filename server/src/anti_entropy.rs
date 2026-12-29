@@ -1,63 +1,46 @@
-//! AP anti-entropy — the reconcile core.
+//! AP anti-entropy: the reconcile core.
 //!
-//! The AP write path is leaderless and W=1: a write is acked after the *local* apply, then
-//! fanned out best-effort to peers ([`crate::ap`]). That fan-out only reaches replicas that are
-//! up *at write time* — a peer that was partitioned or crashed never receives the write, and
-//! nothing in the write path re-delivers it. Anti-entropy is the background process that removes
-//! this drift: replicas periodically compare their data and heal the differences, making AP
-//! convergent after a partition heals, not just available during one.
+//! AP writes are acked after the local apply and fanned out best-effort ([`crate::ap`]), so a peer
+//! that was down at write time misses them. Replicas periodically compare data and heal the
+//! differences:
 //!
-//! ## Comparison strategy
+//! 1. Each replica hashes its data into [`LEAVES`] buckets, chosen by key, and exchanges the
+//!    hashes.
+//! 2. [`diff`] compares the two as Merkle trees to find the buckets that differ.
+//! 3. Only those buckets' entries are fetched, and [`to_adopt`] keeps the Last-Writer-Wins winners.
 //!
-//! Each replica summarizes its data with a Merkle tree over [`LEAVES`] buckets:
-//!
-//! * every key is bucketed by a hash of the key only, so both replicas bucket it identically;
-//! * a leaf's hash folds in every `(key, version)` it contains, so it changes iff any key in it
-//!   has a different latest version between replicas;
-//! * internal nodes hash their children up to a single root.
-//!
-//! Replicas exchange the compact leaf hashes, [`diff`] descends the tree to find the differing
-//! leaves, and only those leaves' entries are fetched and merged. The merge rule is
-//! Last-Writer-Wins on the HLC ([`to_adopt`]): adopt a peer's version when it's newer than (or
-//! missing from) our own — the same rule AP reads already use, so no new conflict resolver is
-//! needed, only delivery of the winning version.
-//!
-//! This module is the transport-free core: it operates on `Vec<Version>` and hashes, with no
-//! engine or gRPC dependency, so reconcile decisions are deterministically testable. The
-//! `server` integration reads `Version`s via [`arcux_engine::Engine::scan_versions`] and moves
-//! digests/entries over the `ApDigest` / `ApFetch` RPCs.
+//! This module has no engine or gRPC dependency, so its decisions are deterministically testable.
+//! The server supplies the data and the `ApDigest` / `ApFetch` RPCs.
 
 use std::collections::HashMap;
 
-/// Number of Merkle leaves (buckets). A power of two so the tree is perfectly balanced;
-/// larger ⇒ finer buckets ⇒ less data re-fetched per differing key, at a bigger digest.
+/// Number of Merkle leaves (buckets). Must be a power of two so the tree is balanced. More leaves
+/// mean less data re-fetched per differing key, but a bigger digest.
 pub const LEAVES: usize = 256;
 
-/// One key's latest AP version on a replica: the value (or a tombstone) at an HLC `version`.
+/// One key's latest AP version on a replica: a value or a tombstone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Version {
     pub key: Vec<u8>,
-    /// The HLC stamp of this version — the Last-Writer-Wins rank.
+    /// The HLC stamp; the highest one wins.
     pub version: u64,
     pub value: Vec<u8>,
     pub is_delete: bool,
 }
 
-/// The compact per-leaf digest of a replica's `[start, end)` state: one hash per bucket.
-/// Exchanged over the wire; both replicas build a [`MerkleTree`] from it to compare.
+/// One hash per bucket of a replica's data, exchanged over the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Digest {
     pub leaves: Vec<u64>,
 }
 
-/// Which leaf a key falls in — a stable hash of the **key only** (never the version), so the
-/// same key lands in the same bucket on every replica.
+/// The leaf a key falls in. Hashes the key only, so every replica agrees on the bucket.
 pub fn bucket_of(key: &[u8]) -> usize {
     (fnv1a(key) as usize) % LEAVES
 }
 
-/// Build the per-leaf digest of `versions`: each leaf's hash folds in the `(key, version)` of
-/// every key bucketed there, in a canonical (key-sorted) order so it's replica-independent.
+/// Build the digest of `versions`. Each leaf hashes its `(key, version)` pairs in key order, so the
+/// result does not depend on input order. Values are not hashed.
 pub fn digest(versions: &[Version]) -> Digest {
     let mut buckets: Vec<Vec<(&[u8], u64)>> = vec![Vec::new(); LEAVES];
     for v in versions {
@@ -78,8 +61,8 @@ pub fn digest(versions: &[Version]) -> Digest {
     Digest { leaves }
 }
 
-/// A balanced binary Merkle tree over [`LEAVES`] leaf hashes, stored as a heap array
-/// (`nodes[1]` is the root; node `i`'s children are `2i`, `2i+1`).
+/// A balanced binary Merkle tree stored as a heap array: `nodes[1]` is the root, and node `i`'s
+/// children are `2i` and `2i + 1`.
 pub struct MerkleTree {
     nodes: Vec<u64>,
 }
@@ -99,9 +82,7 @@ impl MerkleTree {
         self.nodes[1]
     }
 
-    /// Descend from the root collecting the leaf indices whose hashes differ from `other`'s —
-    /// pruning any subtree whose hashes already match (the whole point of the tree). The result
-    /// is the exact set of buckets that need their entries reconciled.
+    /// The leaves whose hashes differ from `other`'s, skipping subtrees that already match.
     fn differing_leaves(&self, other: &MerkleTree) -> Vec<usize> {
         let mut out = Vec::new();
         let mut stack = vec![1usize];
@@ -121,16 +102,14 @@ impl MerkleTree {
     }
 }
 
-/// The leaf buckets whose contents differ between two replicas' digests (via a Merkle
-/// descent). Empty ⇒ the replicas already agree on this range and nothing need be fetched.
+/// The buckets that differ between two digests. Empty means the replicas agree.
 pub fn diff(local: &Digest, remote: &Digest) -> Vec<usize> {
     MerkleTree::from_digest(local).differing_leaves(&MerkleTree::from_digest(remote))
 }
 
-/// Last-Writer-Wins merge: of the `remote` entries, the ones this replica should **adopt** —
-/// a key we lack, or one where the remote's HLC `version` is strictly newer than ours. Equal
-/// versions are the same write (HLCs are unique per write), so they're skipped. `local` maps
-/// our keys to their current HLC version.
+/// Last-Writer-Wins merge: the `remote` entries to adopt, because we lack the key or our version
+/// is older. `local` maps our keys to their HLC versions. Equal versions are skipped, so two
+/// different writes with the same stamp are not reconciled.
 pub fn to_adopt(local: &HashMap<Vec<u8>, u64>, remote: &[Version]) -> Vec<Version> {
     remote
         .iter()
@@ -139,7 +118,7 @@ pub fn to_adopt(local: &HashMap<Vec<u8>, u64>, remote: &[Version]) -> Vec<Versio
         .collect()
 }
 
-// ---- hashing (FNV-1a — small, dependency-free, deterministic) --------------------------
+// ---- hashing (FNV-1a: small, dependency-free, deterministic) ---------------------------
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -153,12 +132,11 @@ fn fnv1a_step(mut h: u64, bytes: &[u8]) -> u64 {
         h ^= b as u64;
         h = h.wrapping_mul(FNV_PRIME);
     }
-    // A length terminator so `[a][b]` and `[ab]` (concatenated fields) can't collide.
+    // End each field, so `[a][b]` and `[ab]` hash differently.
     h ^= 0xff;
     h.wrapping_mul(FNV_PRIME)
 }
 
-/// Combine two child hashes into a parent hash.
 fn mix(a: u64, b: u64) -> u64 {
     let mut h = fnv1a_step(FNV_OFFSET, &a.to_be_bytes());
     h = fnv1a_step(h, &b.to_be_bytes());
@@ -216,7 +194,6 @@ mod tests {
 
     #[test]
     fn tombstone_can_win_by_lww() {
-        // A delete with a higher HLC than our live value must be adopted (it's the last write).
         let local = map(&[v(b"k", 10)]);
         let remote = vec![Version { key: b"k".to_vec(), version: 20, value: vec![], is_delete: true }];
         let adopt = to_adopt(&local, &remote);
@@ -226,11 +203,8 @@ mod tests {
 
     #[test]
     fn merkle_descent_returns_only_the_changed_buckets() {
-        // Many identical keys + a few changed ones: the descent must pinpoint exactly the
-        // changed buckets and prune everything else.
         let mut a: Vec<Version> = (0..1000u64).map(|i| v(format!("key{i}").as_bytes(), i)).collect();
         let mut b = a.clone();
-        // Bump three keys on b.
         for i in [3u64, 500, 777] {
             let idx = b.iter().position(|x| x.key == format!("key{i}").as_bytes()).unwrap();
             b[idx].version += 1_000;
@@ -241,7 +215,6 @@ mod tests {
         expected.dedup();
         let mut got = diff(&digest(&a), &digest(&b));
         got.dedup();
-        // Every changed key's bucket is reported (and only changed buckets).
         for e in &expected {
             assert!(got.contains(e), "bucket {e} should be flagged");
         }

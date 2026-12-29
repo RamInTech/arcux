@@ -1,23 +1,22 @@
-//! A per-node **hybrid logical clock** (HLC) — the timestamp source for the AP write path.
+//! A per-node hybrid logical clock (HLC): the timestamp source for AP writes.
 //!
-//! The CP path orders writes with the cluster TSO (one central oracle). The AP path is
-//! **leaderless** — any replica accepts a write — so there is no central clock to ask. Each
-//! node instead keeps its own HLC: a `u64` packing **physical milliseconds** in the high bits
-//! and a **logical counter** in the low [`LOGICAL_BITS`] (the same layout as the Phase-3b
-//! TSO). Two rules keep timestamps globally comparable across nodes without coordination:
+//! AP writes have no leader and no central clock, so each node stamps its own. A stamp is a `u64`
+//! with physical milliseconds in the high bits and a logical counter in the low [`LOGICAL_BITS`],
+//! the same layout as the TSO. The lowest [`NODE_BITS`] of the counter hold the node id, so two
+//! nodes never issue the same stamp. Replicas could not agree on the winner of two equal stamps.
 //!
-//! - [`now`](Hlc::now) returns a strictly-increasing stamp that tracks wall-clock time;
-//! - [`observe`](Hlc::observe) pulls this clock **forward** to any timestamp seen on an
-//!   incoming write, so a node that receives a remote write never then issues a smaller stamp.
-//!
-//! That `max`-on-receive is what makes Last-Writer-Wins well-defined cluster-wide: the write
-//! with the highest HLC wins, and HLCs can't drift backwards relative to writes they've seen.
+//! [`observe`](Hlc::observe) moves the clock past every stamp received from a peer, so a node never
+//! stamps a later write below one it has already seen. Last-Writer-Wins relies on this.
 
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Width of the logical (low) component — matches the TSO so timestamps read the same way.
+/// Width of the logical (low) part, matching the TSO.
 pub const LOGICAL_BITS: u32 = 18;
+
+/// Node ids are told apart modulo 256. That leaves 1024 stamps per millisecond; a node that needs
+/// more runs slightly ahead of its wall clock.
+const NODE_BITS: u32 = 8;
 
 /// Split a hybrid timestamp into `(physical_ms, logical)`.
 #[inline]
@@ -29,38 +28,31 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// A node-local hybrid logical clock. Cheap to share behind an `Arc`.
 pub struct Hlc {
-    /// The last timestamp issued/observed; the next `now` is strictly greater.
+    /// The last timestamp issued or observed.
     last: Mutex<u64>,
+    node: u64,
 }
 
 impl Hlc {
-    pub fn new() -> Hlc {
-        Hlc { last: Mutex::new(0) }
+    pub fn new(node_id: u64) -> Hlc {
+        Hlc { last: Mutex::new(0), node: node_id % (1 << NODE_BITS) }
     }
 
-    /// Issue the next timestamp: strictly greater than every prior `now`/`observe`, and at
-    /// least the current wall-clock floor (so stamps track real time).
+    /// Issue the next timestamp: greater than every earlier `now` or `observe`, and never behind
+    /// the wall clock.
     pub fn now(&self) -> u64 {
         let mut last = self.last.lock().expect("hlc poisoned");
-        let physical_floor = now_ms() << LOGICAL_BITS;
-        let next = (*last + 1).max(physical_floor);
-        *last = next;
-        next
+        let physical_floor = now_ms() << (LOGICAL_BITS - NODE_BITS);
+        let tick = ((*last >> NODE_BITS) + 1).max(physical_floor);
+        *last = tick << NODE_BITS | self.node;
+        *last
     }
 
-    /// Pull the clock forward to a timestamp seen on an incoming write, so a later `now`
-    /// exceeds it. Keeps Last-Writer-Wins consistent across nodes.
+    /// Move the clock up to a timestamp seen on an incoming write, so the next `now` exceeds it.
     pub fn observe(&self, remote: u64) {
         let mut last = self.last.lock().expect("hlc poisoned");
         *last = (*last).max(remote);
-    }
-}
-
-impl Default for Hlc {
-    fn default() -> Self {
-        Hlc::new()
     }
 }
 
@@ -70,7 +62,7 @@ mod tests {
 
     #[test]
     fn now_is_strictly_monotonic() {
-        let hlc = Hlc::new();
+        let hlc = Hlc::new(1);
         let mut prev = 0;
         for _ in 0..1000 {
             let t = hlc.now();
@@ -80,21 +72,27 @@ mod tests {
     }
 
     #[test]
+    fn two_nodes_never_issue_the_same_stamp() {
+        let (a, b) = (Hlc::new(1), Hlc::new(2));
+        let from_a: std::collections::HashSet<u64> = (0..5000).map(|_| a.now()).collect();
+        assert!((0..5000).all(|_| !from_a.contains(&b.now())));
+    }
+
+    #[test]
     fn observe_pulls_the_clock_forward() {
-        let hlc = Hlc::new();
+        let hlc = Hlc::new(1);
         let a = hlc.now();
-        // A remote write far in the "future" (a node whose wall clock is ahead).
+        // A node whose wall clock is ahead.
         let remote = a + 1_000_000;
         hlc.observe(remote);
-        // Our next stamp must exceed what we observed — so LWW stays well-defined.
         assert!(hlc.now() > remote, "now() must exceed an observed remote timestamp");
     }
 
     #[test]
     fn physical_component_tracks_wall_clock() {
-        let hlc = Hlc::new();
+        let hlc = Hlc::new(1);
         let (phys, _) = split(hlc.now());
-        // The physical part is a recent epoch-ms (sanity: well past year 2020).
+        // Epoch milliseconds, so well past 2020.
         assert!(phys > 1_600_000_000_000, "physical component should be epoch-ms");
     }
 }

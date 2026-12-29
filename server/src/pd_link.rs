@@ -1,17 +1,13 @@
-//! A node's connection to the Placement Driver — one link, shared by the heartbeat, table
-//! creation and the timestamp oracle, that **follows PD's leader**.
+//! A node's connection to the Placement Driver, which follows PD's leader. The heartbeat, table
+//! creation and timestamp oracle share it.
 //!
-//! PD is a Raft group. Only its leader answers: a follower replies `unavailable` with
-//! `not pd leader; leader at <addr>` (see `pd/src/raft_server.rs::redirect`). A node that knew one
-//! PD address and never followed that hint would, after a PD failover, be told "not leader" by
-//! every heartbeat and every timestamp request forever — and since CP transactions take their
-//! timestamps from PD, every CP write in the cluster would stop.
+//! PD is a Raft group and only its leader answers. A follower replies `unavailable` with `not pd
+//! leader; leader at <addr>` (see `redirect` in `pd/src/raft_server.rs`). A node must follow that
+//! hint, or a PD failover would stop its timestamps and so every CP write.
 //!
-//! So a call here: goes to the PD believed to lead; on a redirect naming the leader, goes there
-//! next; on a redirect with no leader yet, or a PD that cannot be reached, moves to the next
-//! address and waits briefly for an election. The number of attempts is bounded, so a PD outage
-//! surfaces as an error rather than a hang, and every channel carries a timeout so a PD that is
-//! alive but not answering cannot hang its caller either.
+//! A redirect that names the leader is followed at once. With no leader yet, or an unreachable PD,
+//! the link pauses and tries the next address. Attempts are bounded and every call has a timeout,
+//! so a PD outage is an error rather than a hang.
 
 use std::future::Future;
 use std::sync::Mutex;
@@ -21,24 +17,24 @@ use arcux_rpc::pd::pd_service_client::PdServiceClient;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Response, Status};
 
-/// How long one PD call may take. `create_table` is the slowest — a Raft round plus a push to
-/// every node — and stays well inside this; a PD that exceeds it is treated as unreachable.
+/// Limit on one PD call. `create_table` is the slowest: a Raft round plus a push to every node.
 const PD_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const PD_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
-/// Pause after a redirect with no leader, or an unreachable PD: long enough for a PD election
-/// (hundreds of ms) to finish, short enough that a caller is not kept waiting for nothing.
+/// Pause when PD has no leader or is unreachable. A few of these span a PD election (hundreds of
+/// ms).
 const PD_RETRY_PAUSE: Duration = Duration::from_millis(100);
 
 pub struct PdLink {
-    /// Every PD address known: those given with `--pd`, plus any a redirect has named.
+    /// Every known PD address: those from `--pd`, plus any named by a redirect.
     endpoints: Mutex<Vec<String>>,
     /// Index into `endpoints` of the PD believed to lead.
     current: Mutex<usize>,
+    /// The last connection and its address, reused because every CP timestamp is a call.
+    connection: Mutex<Option<(String, PdServiceClient<Channel>)>>,
 }
 
 impl PdLink {
-    /// A link to the PD group at `endpoints` (a comma-separated `--pd`, already split). Lazy: no
-    /// connection is made until the first call, so a node can be built before PD is up.
+    /// A link to the PD group at `endpoints`. Connects on the first call, so PD need not be up yet.
     pub fn new(endpoints: Vec<String>) -> Result<PdLink, Box<dyn std::error::Error + Send + Sync>> {
         let endpoints: Vec<String> = endpoints.into_iter().map(|e| as_uri(&e)).collect();
         if endpoints.is_empty() {
@@ -47,29 +43,36 @@ impl PdLink {
         for e in &endpoints {
             Endpoint::from_shared(e.clone()).map_err(|err| format!("invalid PD address {e:?}: {err}"))?;
         }
-        Ok(PdLink { endpoints: Mutex::new(endpoints), current: Mutex::new(0) })
+        Ok(PdLink { endpoints: Mutex::new(endpoints), current: Mutex::new(0), connection: Mutex::new(None) })
     }
 
-    /// Parse `--pd`: one address, or several separated by commas (`a:2379,b:2380,c:2381`).
+    /// Parse `--pd`: one address, or several separated by commas.
     pub fn parse(arg: &str) -> Result<PdLink, Box<dyn std::error::Error + Send + Sync>> {
         PdLink::new(arg.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect())
     }
 
-    /// The PD address currently believed to lead — for messages and logs.
+    /// The PD address currently believed to lead.
     pub fn current_endpoint(&self) -> String {
         let eps = self.endpoints.lock().expect("pd endpoints poisoned");
         eps[*self.current.lock().expect("pd current poisoned") % eps.len()].clone()
     }
 
     fn client(&self) -> PdServiceClient<Channel> {
-        let endpoint = Endpoint::from_shared(self.current_endpoint())
+        let addr = self.current_endpoint();
+        let mut connection = self.connection.lock().expect("pd connection poisoned");
+        if let Some((_, client)) = connection.as_ref().filter(|(a, _)| *a == addr) {
+            return client.clone();
+        }
+        let endpoint = Endpoint::from_shared(addr.clone())
             .expect("validated in PdLink::new")
             .connect_timeout(PD_CONNECT_TIMEOUT)
             .timeout(PD_RPC_TIMEOUT);
-        PdServiceClient::new(endpoint.connect_lazy())
+        let client = PdServiceClient::new(endpoint.connect_lazy());
+        *connection = Some((addr, client.clone()));
+        client
     }
 
-    /// Point at `addr` next — the leader a redirect named — adding it if it is new.
+    /// Use `addr`, the leader named by a redirect, for the next call. Adds it if new.
     fn follow(&self, addr: &str) {
         let addr = as_uri(addr);
         let mut eps = self.endpoints.lock().expect("pd endpoints poisoned");
@@ -89,14 +92,14 @@ impl PdLink {
         *cur = (*cur + 1) % n;
     }
 
-    /// Run `call` against PD's leader, following redirects and skipping unreachable addresses.
-    /// A status PD itself returned for any other reason is the answer, and is returned as is.
+    /// Run `call` against PD's leader, following redirects and skipping unreachable addresses. Any
+    /// other error status is PD's answer and is returned as is.
     pub async fn call<T, F, Fut>(&self, mut call: F) -> Result<T, Status>
     where
         F: FnMut(PdServiceClient<Channel>) -> Fut,
         Fut: Future<Output = Result<Response<T>, Status>>,
     {
-        // Every address twice over: once to find the leader, once more across an election.
+        // Twice around: once to find the leader, once more across an election.
         let attempts = 2 * self.endpoints.lock().expect("pd endpoints poisoned").len() + 1;
         let mut last = Status::unavailable("PD is unreachable");
         for _ in 0..attempts {
@@ -109,7 +112,8 @@ impl PdLink {
                             self.rotate();
                             tokio::time::sleep(PD_RETRY_PAUSE).await;
                         }
-                        // Never reached PD (connection refused, timed out): try the next one.
+                        // Never got an answer from PD (connection refused, timed out): try the next
+                        // one.
                         None if std::error::Error::source(&s).is_some()
                             || s.code() == tonic::Code::DeadlineExceeded =>
                         {
@@ -126,8 +130,8 @@ impl PdLink {
     }
 }
 
-/// Is this PD's "not the leader" answer? `Some(Some(addr))` names the leader, `Some(None)` means
-/// no leader is elected yet, `None` is any other status.
+/// Parse PD's "not the leader" answer. `Some(Some(addr))` names the leader, `Some(None)` means none
+/// is elected yet, and `None` is any other status.
 fn redirect(s: &Status) -> Option<Option<String>> {
     if s.code() != tonic::Code::Unavailable {
         return None;
@@ -156,7 +160,7 @@ mod tests {
         let s = Status::unavailable("not pd leader; leader at http://127.0.0.1:2380");
         assert_eq!(redirect(&s), Some(Some("http://127.0.0.1:2380".to_string())));
         assert_eq!(redirect(&Status::unavailable("not pd leader; no leader elected yet")), Some(None));
-        // Any other refusal is PD's answer, not a redirect.
+        // Any other refusal is PD's answer.
         assert_eq!(redirect(&Status::unavailable("create_table: only 1 of 3 voters")), None);
         assert_eq!(redirect(&Status::already_exists("table exists")), None);
     }
