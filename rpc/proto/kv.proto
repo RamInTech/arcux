@@ -1,12 +1,10 @@
 syntax = "proto3";
 
-// arcux KV wire contract — v1 (frozen).
+// arcux KV wire contract.
 //
-// Compatibility rules:
-//   * Field numbers are append-only — never renumber or reuse a removed number.
-//   * Removed fields move into a `reserved` range.
-//   * New fields must be optional/defaulted so existing peers stay compatible.
-// Every message reserves 50-99 for forward-compatible additions.
+// - Field numbers are append-only: never renumber or reuse one.
+// - Removed fields move into a `reserved` range. Every message reserves 50-99 for additions.
+// - New fields must be optional or defaulted, so existing peers stay compatible.
 
 package kv;
 
@@ -23,56 +21,36 @@ service KvService {
   rpc Put(PutRequest) returns (PutResponse);
   // Autocommit single-key delete.
   rpc Delete(DeleteRequest) returns (DeleteResponse);
-  // Snapshot range scan — wire frozen now; server returns UNIMPLEMENTED until the
-  // Phase 1b merging iterator lands.
+  // Snapshot range scan.
   rpc Scan(ScanRequest) returns (ScanResponse);
-  // Split the region owning `split_key` at that key (Phase 3, operational). The data
-  // node is authoritative for its region epochs, so the split takes effect here and is
-  // reported to PD on the next heartbeat.
-  rpc SplitRegion(SplitRegionRequest) returns (SplitRegionResponse);
-  // Merge the region starting at `boundary_key` into its left neighbour (Phase 3b, the
-  // inverse of SplitRegion). Both halves must live on this node; the epoch is bumped and
-  // the new topology reported to PD on the next heartbeat.
-  rpc MergeRegion(MergeRegionRequest) returns (MergeRegionResponse);
-  // Declare a new table and stand up its region live, no restart (single-node only for now —
-  // no PD/multi-node placement push exists yet). Fails if the name is already declared or the
-  // target key range already holds data (live splitting of an existing region's data is not
-  // supported; pick an unused prefix).
+  // Declare a table and start its region, with no restart. PD allocates the id. Repeating a call
+  // with the same regime succeeds; a different regime fails.
   rpc CreateTable(CreateTableRequest) returns (CreateTableResponse);
-  // List the tables declared on this node (startup --table flags plus any live CreateTable),
-  // each with its regime. Node-local, like CreateTable — there is no PD-served catalog yet, so
-  // this reports what *this* node knows, not a cluster-wide view.
+  // List every table, from this node's copy of PD's catalog.
   rpc ListTables(ListTablesRequest) returns (ListTablesResponse);
-  // Internal (PD→node): re-read your region assignment from PD now, rather than waiting out the
-  // periodic heartbeat. Purely an optimization — the heartbeat is the safety net, so a lost
-  // nudge costs latency and never correctness. Answers with what the node ended up hosting, so
-  // PD can tell when a quorum of a new region's voters is ready.
+  // Internal (PD to node): re-read the region assignment now. Only an optimization, since the
+  // heartbeat does the same later. The answer lets PD see when a quorum of a new region's voters is
+  // ready.
   rpc Reconcile(ReconcileRequest) returns (ReconcileResponse);
-  // Internal (node→node): replicate an AP write to a peer replica (Phase 5). Leaderless +
-  // HLC-stamped + Last-Writer-Wins; the coordinator that took the client write fans it out.
+  // Internal (node to node): copy an AP write to a peer. The coordinator that took the write sends
+  // it to every replica; the highest HLC stamp wins.
   rpc ReplicateAp(ReplicateApRequest) returns (ReplicateApResponse);
-  // Internal (node→node): AP anti-entropy (Phase 5b). ApDigest returns a peer's compact
-  // Merkle leaf hashes for an AP region; the caller diffs against its own to find divergent
-  // buckets, then ApFetch pulls those buckets' (or specific keys') latest versions to
-  // Last-Writer-Wins-merge — the background convergence the best-effort fan-out can't promise.
+  // Internal (node to node): AP anti-entropy. ApDigest returns a region's Merkle leaf hashes, which
+  // the caller compares with its own. ApFetch then pulls the entries of the buckets that differ.
+  // This repairs writes the best-effort replication missed.
   rpc ApDigest(ApDigestRequest) returns (ApDigestResponse);
   rpc ApFetch(ApFetchRequest) returns (ApFetchResponse);
-  // Cross-region Percolator (Phase 5): ask a transaction's **primary** region for its fate,
-  // so a reader that meets a secondary lock — whose primary may live in another region —
-  // learns whether to roll the key forward or back. Evaluated on the primary's region leader;
-  // an expired primary lock is rolled back through Raft before the verdict is reported.
+  // Ask a transaction's primary region for its fate, so a reader that meets a secondary lock knows
+  // whether to roll it forward or back. Runs on the primary's leader. An expired primary lock is
+  // rolled back through Raft before the answer is sent.
   rpc CheckTxnStatus(CheckTxnStatusRequest) returns (CheckTxnStatusResponse);
-  // Cross-region Percolator (Phase 5): roll a set of keys (all owned by one region) **forward**
-  // to commit_ts (> 0) or **back** (== 0). Drives secondary finalization and reader-driven
-  // resolution; each is applied through the key region's Raft log.
+  // Roll keys of one region forward to commit_ts, or back if it is 0, through that region's Raft
+  // log.
   rpc ResolveLock(ResolveLockRequest) returns (ResolveLockResponse);
 }
 
-// Routing context a region-aware client attaches to every data request: the region
-// (and epoch) it believes owns the key(s). The server validates it and replies with a
-// RegionStale KeyError if the epoch is out of date or the key is out of range. A zero
-// `region_id` means "no routing" (direct single-node access) and skips validation —
-// the Phase-2 client behaviour, preserved for compatibility.
+// The region and epoch a client believes own the key(s). The server answers RegionStale if the
+// epoch is out of date or the key is out of range. region_id 0 skips the check.
 message Context {
   uint64 region_id = 1;
   uint64 region_epoch = 2;
@@ -91,7 +69,7 @@ message Mutation {
   reserved 50 to 99;
 }
 
-// --- structured per-key error model (frozen; some variants unused on a single node) ---
+// --- structured per-key error model ---
 
 message Conflict {
   string detail = 1;
@@ -102,28 +80,28 @@ message Locked {
   uint64 lock_ts = 2;
   uint64 ttl = 3;
   string detail = 4;
+  bytes key = 5;  // the locked key, as stored
 }
 
 message NotLeader {
-  bytes leader_hint = 1;  // unused on a single node (always leader)
+  bytes leader_hint = 1;  // the leader's node id, big-endian; empty when unknown
 }
 
 message RegionStale {
-  uint64 new_epoch = 1;   // unused until regions exist (Phase 3+)
+  uint64 new_epoch = 1;   // the current epoch; 0 when this node does not host the region
 }
 
 message KeyError {
   oneof kind {
     Conflict conflict = 1;        // write-after-snapshot / concurrent prewrite
-    Locked locked = 2;            // structured lock info (reserved for richer prewrite)
+    Locked locked = 2;            // for reader-driven resolution
     string invalid = 3;           // bad argument
-    string retryable = 4;         // key locked by an in-flight txn => back off & retry
-    NotLeader not_leader = 5;     // frozen; not emitted single-node
-    RegionStale region_stale = 6; // frozen; not emitted single-node
-    // The write was appended to a leader's log but never confirmed committed: that leader
-    // stepped down, or the commit did not land within its deadline. It may still commit under
-    // the next leader, or be discarded with the old one — so the caller must **not** simply
-    // retry, as it would with NotLeader. Read the key back to find out.
+    string retryable = 4;         // locked by an in-flight txn => back off and retry
+    NotLeader not_leader = 5;     // this replica does not lead the region
+    RegionStale region_stale = 6; // the route is out of date => re-resolve
+    // The write is in a leader's log but was never confirmed: the leader stepped down or the commit
+    // timed out. It may still commit or be discarded, so do not retry it as with NotLeader. Read
+    // the key back to find out.
     string undetermined = 7;
   }
   reserved 50 to 99;
@@ -155,7 +133,7 @@ message PrewriteResponse {
 message CommitRequest {
   uint64 start_ts = 1;
   bytes primary = 2;
-  repeated bytes keys = 3;  // all keys in the txn (primary + secondaries)
+  repeated bytes keys = 3;  // primary and secondaries
   Context context = 4;
   reserved 50 to 99;
 }
@@ -219,16 +197,15 @@ message ScanRequest {
   uint64 read_ts = 4;
   Context context = 5;
   string table = 6;  // table name; empty start_key+end_key => "scan the whole table". Bounds are
-                     // bare user keys — the server prefixes them with the table's id, and strips
-                     // that prefix from every key it returns. Empty means `default` (id 0).
+                     // bare user keys: the server adds the table's id prefix, and strips it from
+                     // every key it returns. Empty means `default` (id 0).
   reserved 50 to 99;
 }
 message ScanResponse {
   repeated Kv pairs = 1;
+  KeyError error = 2;  // a lock blocks the scan; `pairs` is then empty
   reserved 50 to 99;
 }
-
-// --- region split (Phase 3) ---
 
 message RegionInfo {
   uint64 id = 1;
@@ -237,25 +214,8 @@ message RegionInfo {
   uint64 epoch = 4;
   reserved 50 to 99;
 }
-message SplitRegionRequest {
-  bytes split_key = 1;  // must fall strictly inside an existing region
-  reserved 50 to 99;
-}
-message SplitRegionResponse {
-  RegionInfo left = 1;   // original id, range [start, split_key), epoch bumped
-  RegionInfo right = 2;  // fresh id, range [split_key, end), epoch bumped
-  reserved 50 to 99;
-}
-message MergeRegionRequest {
-  bytes boundary_key = 1;  // the start key of the right region to fold into its left neighbour
-  reserved 50 to 99;
-}
-message MergeRegionResponse {
-  RegionInfo merged = 1;   // left id, range [left.start, right.end), epoch bumped
-  reserved 50 to 99;
-}
 
-// --- dynamic table creation (single-node) ---
+// --- tables ---
 
 enum Regime {
   CP = 0;
@@ -267,8 +227,8 @@ message CreateTableRequest {
   reserved 50 to 99;
 }
 message CreateTableResponse {
-  RegionInfo region = 1;  // the newly carved region hosting the table
-  uint32 table_id = 2;    // the id PD allocated; every key in this table is stored under be32(id)
+  RegionInfo region = 1;
+  uint32 table_id = 2;    // every key in the table is stored under be32(id)
   reserved 50 to 99;
 }
 
@@ -278,47 +238,47 @@ message ListTablesRequest {
 message TableInfo {
   string name = 1;
   Regime regime = 2;
-  uint32 id = 3;  // the table's id — the be32 prefix every one of its keys is stored under
+  uint32 id = 3;  // every key in the table is stored under be32(id)
   reserved 50 to 99;
 }
 message ReconcileRequest {
   reserved 50 to 99;
 }
 message ReconcileResponse {
-  uint64 catalog_version = 1;      // the version this node has applied after reconciling
-  repeated uint64 region_ids = 2;  // the regions it now hosts
+  uint64 catalog_version = 1;      // the version now applied
+  repeated uint64 region_ids = 2;  // the regions now hosted
   reserved 50 to 99;
 }
 
 message ListTablesResponse {
-  // Every table, sorted by name, including the built-in `default` (id 0, always CP) that an
-  // empty table name resolves to. `default` is reserved: it always exists and is never declarable.
+  // Sorted by name. Includes the built-in `default` (id 0, always CP), which an empty table name
+  // resolves to and which cannot be declared.
   repeated TableInfo tables = 1;
   reserved 50 to 99;
 }
 
-// --- AP replication (Phase 5) ---
+// --- AP replication ---
 
 message ReplicateApRequest {
   uint64 region_id = 1;
   bytes key = 2;
   bytes value = 3;       // ignored when is_delete
-  bool is_delete = 4;    // true ⇒ a tombstone
-  uint64 hlc_ts = 5;     // the coordinator's HLC stamp; the write's MVCC version + LWW rank
+  bool is_delete = 4;    // true => a tombstone
+  uint64 hlc_ts = 5;     // the coordinator's stamp: MVCC version and last-writer-wins rank
   reserved 50 to 99;
 }
 message ReplicateApResponse {
   reserved 50 to 99;
 }
 
-// --- AP anti-entropy (Phase 5b) ---
+// --- AP anti-entropy ---
 
-// One key's latest version on a replica — the reconcile unit (mirrors the core `Version`).
+// One key's latest version on a replica.
 message ApEntry {
   bytes key = 1;
-  uint64 hlc = 2;        // the version's HLC stamp (the Last-Writer-Wins rank)
+  uint64 hlc = 2;        // last-writer-wins rank
   bytes value = 3;       // empty when is_delete
-  bool is_delete = 4;    // a tombstone can itself win by LWW
+  bool is_delete = 4;    // a tombstone can win too
   reserved 50 to 99;
 }
 
@@ -327,14 +287,14 @@ message ApDigestRequest {
   reserved 50 to 99;
 }
 message ApDigestResponse {
-  repeated fixed64 leaves = 1;  // the region's Merkle leaf hashes (compact digest)
+  repeated fixed64 leaves = 1;  // one hash per bucket
   reserved 50 to 99;
 }
 
 message ApFetchRequest {
   uint64 region_id = 1;
-  repeated uint32 buckets = 2;  // fetch every key whose Merkle bucket is in this set…
-  repeated bytes keys = 3;      // …and/or these specific keys (used by read-repair)
+  repeated uint32 buckets = 2;  // every key in these Merkle buckets
+  repeated bytes keys = 3;      // and these keys, for read-repair
   reserved 50 to 99;
 }
 message ApFetchResponse {
@@ -342,19 +302,19 @@ message ApFetchResponse {
   reserved 50 to 99;
 }
 
-// --- cross-region Percolator (Phase 5) ---
+// --- cross-region Percolator ---
 
-// A transaction's fate, as told by its primary key (the mirror of engine `TxnStatus`).
+// A transaction's fate, as told by its primary key.
 enum TxnFate {
-  COMMITTED = 0;    // committed at `commit_ts` → roll the encountered key forward
-  ROLLED_BACK = 1;  // dead (never committed / lock expired) → roll the key back
-  LOCKED = 2;       // primary lock still alive (`ttl` not expired) → wait and retry
+  COMMITTED = 0;    // at `commit_ts` => roll the key forward
+  ROLLED_BACK = 1;  // never committed, or lock expired => roll the key back
+  LOCKED = 2;       // primary lock still alive => wait and retry
 }
 
 message CheckTxnStatusRequest {
-  bytes primary = 1;    // the transaction's primary key (from the secondary lock)
-  uint64 start_ts = 2;  // the locked transaction's start_ts
-  uint64 now_ts = 3;    // the reader's timestamp — drives TTL expiry of the primary lock
+  bytes primary = 1;    // from the secondary lock
+  uint64 start_ts = 2;  // of the locked transaction
+  uint64 now_ts = 3;    // the reader's timestamp, which decides if the primary lock expired
   Context context = 4;
   reserved 50 to 99;
 }
@@ -362,18 +322,18 @@ message CheckTxnStatusResponse {
   TxnFate fate = 1;
   uint64 commit_ts = 2;  // set when fate == COMMITTED
   uint64 ttl = 3;        // set when fate == LOCKED
-  KeyError error = 4;    // NotLeader / RegionStale ⇒ re-route to the primary's leader
+  KeyError error = 4;    // NotLeader / RegionStale => re-route to the primary's leader
   reserved 50 to 99;
 }
 
 message ResolveLockRequest {
   repeated bytes keys = 1;  // all in one region
   uint64 start_ts = 2;
-  uint64 commit_ts = 3;     // 0 ⇒ roll back; > 0 ⇒ roll forward at this commit_ts
+  uint64 commit_ts = 3;     // 0 => roll back
   Context context = 4;
   reserved 50 to 99;
 }
 message ResolveLockResponse {
-  KeyError error = 1;  // NotLeader / RegionStale ⇒ re-route to the keys' region leader
+  KeyError error = 1;  // NotLeader / RegionStale => re-route to the region's leader
   reserved 50 to 99;
 }

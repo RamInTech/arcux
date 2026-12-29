@@ -1,45 +1,30 @@
 syntax = "proto3";
 
-// arcux Placement Driver wire contract — v3.
-//
-// Phase 3 implements all of PdService: GetTimestamp is served from the authoritative
-// cluster TSO; GetRegion/ListRegions route from PD's aggregated region view; Heartbeat
-// carries the regions a data node owns, which PD aggregates. (GetTimestamp was served
-// from a node-local stand-in in Phase 2.) Field numbers are append-only; every message
+// arcux Placement Driver wire contract. Field numbers are append-only; every message
 // reserves 50-99.
-//
-// Phase 3b distributes regions across nodes: a region now carries its owning node's id
-// and serving address, Heartbeat advertises the reporting node's address and (in its
-// response) the regions PD authoritatively assigns back to that node. All additions use
-// fresh field numbers, so v2 peers stay wire-compatible.
 
 package pd;
 
 service PdService {
+  // Reserve a block of timestamps from the cluster's one oracle.
   rpc GetTimestamp(GetTimestampRequest) returns (GetTimestampResponse);
+  // The region covering a key, and the node serving it.
   rpc GetRegion(GetRegionRequest) returns (GetRegionResponse);
+  // A node reports its liveness, address and regions; PD answers with its assignment.
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
-  // Phase 3: the whole aggregated region view, for client routing caches + tooling.
-  rpc ListRegions(ListRegionsRequest) returns (ListRegionsResponse);
-  // The cluster-wide catalog as PD has heard it: the union of every node's declared tables,
-  // plus any table two nodes describe with *different* regimes. Nothing checks today that a
-  // cluster was started with matching --table flags, and a mismatch silently tiles and routes
-  // the same keys differently on different nodes; this is how that becomes visible.
+  // The cluster-wide catalog.
   rpc ListTables(ListTablesRequest) returns (ListTablesResponse);
-  // Declare a table cluster-wide: PD carves its range out of the region table, mints a stable
-  // region id, and pushes the new assignment to every affected node. The single-node path
-  // carves locally instead; this is what makes `create table` work on a cluster.
+  // Declare a table cluster-wide. PD allocates its id and region, then pushes the new assignment to
+  // every affected node.
   rpc CreateTable(CreateTableRequest) returns (CreateTableResponse);
 }
 
-// How a range is served. Mirrors kv.Regime, which is a different proto package — PD's copy is
-// kept separate so the placement contract doesn't depend on the KV one.
+// How a range is served. A copy of kv.Regime, so this contract does not depend on the KV one.
 enum Regime {
   CP = 0;
   AP = 1;
 }
 
-// One table in PD's catalog: its name, how it is served, and the id PD allocated for it.
 message TableDecl {
   string name = 1;
   Regime regime = 2;
@@ -47,39 +32,38 @@ message TableDecl {
   reserved 50 to 99;
 }
 
-// A node and the endpoint its peers reach it at. PD hands these out so a node can talk to the
-// other voters of a region it was assigned without having been told about them at startup.
+// A node and the endpoint its peers reach it at.
 message NodeAddr {
   uint64 node_id = 1;
   string address = 2;
   reserved 50 to 99;
 }
 
-// A region as PD sees it (the canonical placement record).
+// A region as PD sees it.
 message Region {
   uint64 id = 1;
   bytes start_key = 2;  // empty => -inf
   bytes end_key = 3;    // empty => +inf
   uint64 epoch = 4;
-  uint64 node_id = 5;   // owning data node (Phase 3b); 0 => unplaced/legacy
-  string address = 6;   // owning node's serving endpoint, e.g. "http://127.0.0.1:50051"
-  Regime regime = 7;            // how this range is served (CP => Raft, AP => leaderless)
-  repeated uint64 voters = 8;   // the region's replica set; empty => unreplicated/legacy.
-                                // node_id above names one holder, which cannot describe a
-                                // three-voter region on its own.
-  repeated uint64 desired = 9;  // the voter set PD wants: `voters` plus the live nodes it should
-                                // grow to, capped at the replication target. A node listed here
-                                // but not in `voters` joins as a learner; the region's leader
-                                // adds it by membership change. Empty on a node's own report.
+  uint64 node_id = 5;   // unused since v24; always 0
+  string address = 6;   // unused since v24; always empty
+  Regime regime = 7;            // CP => Raft, AP => leaderless
+  repeated uint64 voters = 8;   // the replica set; empty => unreplicated
+  repeated uint64 desired = 9;  // the voter set PD wants. A node here but not in `voters` joins as
+                                // a learner, added by the region's leader. A voter missing here is
+                                // dead and has a replacement: the leader removes it last.
+                                // Empty in a node's own report.
+  uint64 voters_index = 10;     // the log index `voters` is committed as of. PD keeps the report
+                                // with the highest one. 0 => not known to be committed.
   reserved 50 to 99;
 }
 
 message GetTimestampRequest {
-  uint32 count = 1;  // number of timestamps requested (>= 1)
+  uint32 count = 1;  // >= 1
   reserved 50 to 99;
 }
 message GetTimestampResponse {
-  uint64 timestamp = 1;  // first allocated ts; [timestamp, timestamp+count) are reserved
+  uint64 timestamp = 1;  // first of the block [timestamp, timestamp+count)
   uint32 count = 2;
   reserved 50 to 99;
 }
@@ -93,42 +77,33 @@ message GetRegionResponse {
   bytes start_key = 2;
   bytes end_key = 3;
   uint64 epoch = 4;
-  uint64 node_id = 5;   // owning data node (Phase 3b)
-  string address = 6;   // owning node's serving endpoint, for per-node routing
+  uint64 node_id = 5;
+  string address = 6;   // the owning node's serving endpoint
   reserved 50 to 99;
 }
 
 message HeartbeatRequest {
   uint64 node_id = 1;
-  repeated Region regions = 2;  // the regions this node currently owns
-  string address = 3;           // this node's serving endpoint (Phase 3b)
-  repeated TableDecl tables = 4;  // the tables this node has declared (--table flags plus any
-                                  // live CreateTable); empty for a node with no catalog
-  // The data directory's store id, minted the first time the directory is claimed. PD binds the
-  // first one it hears for a node id and refuses a different one, so a second process under the
-  // same id — or a disk reused under it — cannot vote as that node. Empty from an older node.
+  repeated Region regions = 2;  // the regions this node owns
+  string address = 3;
+  repeated TableDecl tables = 4;  // always empty: PD owns the catalog
+  // Random id stamped on the data directory when it is first claimed. PD binds the first one it
+  // hears for a node id and refuses any other, so two directories cannot vote as the same node.
   string store_id = 5;
   reserved 50 to 99;
 }
 message HeartbeatResponse {
-  // The regions PD authoritatively assigns to this node (Phase 3b). On first
-  // heartbeat of a fresh cluster this seeds the node's region set; thereafter it
-  // reflects PD's placement view, making Heartbeat a two-way sync.
+  // The regions PD assigns to this node.
   repeated Region regions = 1;
-  // PD's catalog version at the time this assignment was computed. Monotonic. A node ignores
-  // any assignment carrying a version it has already applied, so a reordered or replayed
-  // response can never walk it back to older state.
+  // PD's catalog version for this assignment. Monotonic: a node ignores a version it has already
+  // applied, so a delayed response cannot take it back to older state.
   uint64 catalog_version = 2;
-  // The tables PD's catalog holds, so a node adopting an assignment also learns their ids and
-  // regimes — which is how it resolves a request's table name to the id its keys are stored under.
+  // PD's catalog. Nodes use it to resolve a table name to the id its keys are stored under.
   repeated TableDecl tables = 3;
-  // Where to reach every node PD knows about. A region's `voters` are ids; these are the
-  // addresses for them, so a node can found a group with peers it was never given at startup.
+  // Addresses for every node PD knows about, so a node can reach the voters it is grouped with.
   repeated NodeAddr nodes = 4;
-  // How many voters PD grows every region to (`arcux-pd --replicas N`). A node cannot derive
-  // this: `desired` is members ∪ live, so on a fresh one-node cluster it is a single id and says
-  // nothing about the target. Sent so a node can report what a region it founds is still short
-  // of. 0 means "unknown" — an older PD, or the single-process one, which places nothing.
+  // How many voters PD grows every region to (`arcux-pd --replicas N`). `desired` cannot show this,
+  // because it counts only nodes that exist. 0 means unknown (the single-process PD).
   uint32 replicas = 5;
   reserved 50 to 99;
 }
@@ -139,25 +114,17 @@ message CreateTableRequest {
   reserved 50 to 99;
 }
 message CreateTableResponse {
-  Region region = 1;          // the newly carved region, with its stable id and voter set
-  uint64 catalog_version = 2; // the version this declaration produced
-  uint32 table_id = 3;        // the id PD allocated for the table
-  reserved 50 to 99;
-}
-
-message ListRegionsRequest {
-  reserved 50 to 99;
-}
-message ListRegionsResponse {
-  repeated Region regions = 1;  // all regions PD knows about, sorted by start_key
+  Region region = 1;          // with its stable id and voter set
+  uint64 catalog_version = 2;
+  uint32 table_id = 3;
   reserved 50 to 99;
 }
 
 message ListTablesRequest {
   reserved 50 to 99;
 }
-// One table two nodes describe differently — a misconfigured cluster, since a table's regime
-// decides how its keys are tiled and routed.
+// Never sent: only PD declares tables, so nodes cannot disagree. Kept because field numbers are
+// append-only.
 message TableConflict {
   string name = 1;
   Regime regime = 2;      // what `node_id` reports
@@ -167,7 +134,7 @@ message TableConflict {
   reserved 50 to 99;
 }
 message ListTablesResponse {
-  repeated TableDecl tables = 1;        // union across nodes, sorted by name
-  repeated TableConflict conflicts = 2; // empty when every node agrees
+  repeated TableDecl tables = 1;        // sorted by name
+  repeated TableConflict conflicts = 2; // always empty
   reserved 50 to 99;
 }

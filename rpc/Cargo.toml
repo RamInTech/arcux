@@ -3,7 +3,7 @@ name = "arcux-rpc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "arcux Phase 2: frozen gRPC wire contract (kv/raft/pd) + generated tonic/prost code."
+description = "gRPC wire contract (kv/raft/pd) + generated tonic/prost code."
 
 [dependencies]
 prost.workspace = true
