@@ -1,32 +1,24 @@
 [workspace]
 resolver = "2"
 members = ["engine", "rpc", "pd", "raft", "raft-wal", "server", "client"]
-
-# Phase 1 populated `engine/`. Phase 2 added the network layer: `rpc/` (frozen wire
-# contract), `server/` (tonic server over the engine), `client/` (async SDK). Phase 3
-# adds `pd/` — the Placement Driver: the cluster TSO + region registry/router. Phase 4
-# adds `raft/` — the hand-rolled consensus core. Later phases add `txn/`, `obs/`,
-# `bench/`, `chaos/` (see README).
+# A local tool that git ignores, so the workspace must build without it.
+exclude = ["bench"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-repository = "arcux"
 
 [workspace.dependencies]
-# Phase 1 — engine
 crossbeam-skiplist = "0.1"
 crossbeam-channel = "0.5"
 crc32c = "0.6"
 thiserror = "2"
 parking_lot = "0.12"
 libc = "0.2"
-proptest = "1"
 tempfile = "3"
 
-# Phase 2 — network layer (tonic 0.14 splits prost codegen into tonic-prost-build /
-# tonic-prost; keep tonic / tonic-prost(-build) / prost on the same 0.14 line).
+# Keep tonic / tonic-prost(-build) / prost on the same 0.14 line.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
 tonic = "0.14"
 tonic-prost = "0.14"

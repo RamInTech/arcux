@@ -1,25 +1,22 @@
+# Build output
 /target
-**/*.rs.bk
 *.pdb
-.claude
-.DS_Store
+*.rs.bk
+
+# Local data directories
 /arcux-data
 /arcux-pd-data
 /arcux-n*
-arcux.md
-phase1_details.md
-phase1b_details.md
-phase2_details.md
-phase3_details.md
-phase3b_details.md
-phase4_details.md
-phase4b_details.md
-phase4b+_details.md
-phase4b++_details.md
-pending.md
-phase5_details.md
-phase5b_details.md
+/arcux-pd-n*
+/data
 
-command.md
-INTERVIEW_GUIDE.md
-CODEBASE_GUIDE.md
+# Working docs and tools, kept out of the repo on purpose
+/docs
+/studio
+/bench
+/arcux.md
+/command.md
+/Arcux.pdf
+/CLAUDE.md
+/.claude
+.DS_Store
