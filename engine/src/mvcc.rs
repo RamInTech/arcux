@@ -13,7 +13,7 @@
 
 use crate::db::Engine;
 use crate::error::{Error, Result};
-use crate::keys::{decode_write_value, encode_data_key, version_of_same_key, Cf, Lock, Value};
+use crate::keys::{encode_data_key, Cf, Lock, Value};
 
 /// A transaction's fate, as decided by its primary key. The primary may be in another region, so
 /// this is also what a `CheckTxnStatus` RPC returns.
@@ -81,15 +81,9 @@ impl Engine {
 
     /// Steps 2 and 3 of a read. The caller has already dealt with any shadowing lock.
     pub(crate) fn read_committed(&self, user_key: &[u8], read_ts: u64) -> Result<Option<Vec<u8>>> {
-        let seek = encode_data_key(user_key, read_ts);
-        let Some((wkey, start_ts_bytes)) = self.seek_cf_raw(Cf::Write, &seek)? else {
+        let Some((_, start_ts)) = self.newest_commit(user_key, read_ts)? else {
             return Ok(None);
         };
-        if version_of_same_key(&wkey, &seek).is_none() {
-            return Ok(None);
-        }
-        let start_ts =
-            decode_write_value(&start_ts_bytes).ok_or_else(|| Error::corruption("write-cf value"))?;
 
         match self.get_cf_raw(Cf::Default, &encode_data_key(user_key, start_ts))? {
             Some(val_bytes) => {
@@ -162,22 +156,15 @@ impl Engine {
     /// The `commit_ts` of the primary's commit record for `start_ts`, scanning newest to oldest.
     /// `None` if there is none (aborted or still pending).
     pub(crate) fn find_commit_ts(&self, primary: &[u8], start_ts: u64) -> Result<Option<u64>> {
-        let newest = encode_data_key(primary, u64::MAX);
-        let mut seek = newest.clone();
-        loop {
-            let Some((wkey, wval)) = self.seek_cf_raw(Cf::Write, &seek)? else {
-                return Ok(None);
-            };
-            let Some(commit_ts) = version_of_same_key(&wkey, &newest) else {
-                return Ok(None);
-            };
-            if decode_write_value(&wval) == Some(start_ts) {
+        let mut max_ts = u64::MAX;
+        while let Some((commit_ts, started)) = self.newest_commit(primary, max_ts)? {
+            if started == start_ts {
                 return Ok(Some(commit_ts));
             }
-            // The next-older version is the smallest key greater than `wkey`.
-            seek = wkey;
-            seek.push(0);
+            let Some(older) = commit_ts.checked_sub(1) else { break };
+            max_ts = older;
         }
+        Ok(None)
     }
 
     /// Commit `key`, only if its lock still belongs to `start_ts`.

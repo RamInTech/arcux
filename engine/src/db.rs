@@ -32,10 +32,11 @@ use parking_lot::{Mutex, RwLock};
 use crate::batch::WriteBatch;
 use crate::error::{Error, Result};
 use crate::fsutil::sync_dir;
-use crate::keys::{Cf, Lock, LockKind};
+use crate::keys::{decode_write_value, encode_data_key, version_of_same_key, Cf, Lock, LockKind};
 use crate::manifest::Manifest;
 use crate::memtable::{MemValue, Memtable};
 use crate::options::Options;
+use crate::sstable::filter::key_hash;
 use crate::sstable::{SstReader, SstWriter};
 use crate::wal::{WalReader, WalWriter};
 
@@ -97,8 +98,8 @@ struct Core {
     active: RwLock<Arc<Memtable>>,
     /// Frozen memtables not yet flushed, oldest first.
     immutable: Mutex<Vec<Arc<Memtable>>>,
-    /// Live SSTables, oldest first.
-    sstables: Mutex<Vec<Arc<SstReader>>>,
+    /// Live SSTables, oldest first. A reader clones the `Arc` and reads the files without the lock.
+    sstables: RwLock<Arc<Vec<Arc<SstReader>>>>,
     /// The current WAL segment. Only the committer appends.
     wal: Mutex<WalWriter>,
     /// Last assigned log sequence number.
@@ -117,8 +118,9 @@ struct Core {
     /// Serializes manifest rewrites.
     manifest_lock: Mutex<()>,
     /// Makes a batch visible to readers in all CFs at once. The committer holds the write side
-    /// while applying a batch or swapping levels; a reader holds the read side for a whole `get_cf`
-    /// or `seek_cf`. The CFs are separate skiplists, so without this a reader could see a commit's
+    /// while applying a batch or swapping levels. A reader holds the read side while it searches
+    /// the memtables and takes the SSTable list; SSTables never change, so it reads them
+    /// afterwards. The CFs are separate skiplists, so without this a reader could see a commit's
     /// lock removed but not its Write record, and return a stale version.
     read_gate: RwLock<()>,
 }
@@ -229,9 +231,25 @@ impl Core {
     }
 
     fn newest_commit_ts(&self, key: &[u8]) -> Result<Option<u64>> {
-        let seek = crate::keys::encode_data_key(key, u64::MAX);
-        let found = self.seek_cf(Cf::Write, &seek)?;
-        Ok(found.and_then(|(wkey, _)| crate::keys::version_of_same_key(&wkey, &seek)))
+        Ok(self.newest_commit(key, u64::MAX)?.map(|(commit_ts, _)| commit_ts))
+    }
+
+    /// `(commit_ts, start_ts)` of `key`'s newest commit with `commit_ts <= max_ts`.
+    fn newest_commit(&self, key: &[u8], max_ts: u64) -> Result<Option<(u64, u64)>> {
+        let mut from = encode_data_key(key, max_ts);
+        let hash = key_hash(Cf::Write, &from);
+        // A skipped table holds no version of `key`, so the first entry found is still right.
+        while let Some((wkey, value)) = self.seek_entry(Cf::Write, &from, Some(hash))? {
+            let Some(commit_ts) = version_of_same_key(&wkey, &from) else { break };
+            if let MemValue::Put(value) = value {
+                let start_ts =
+                    decode_write_value(&value).ok_or_else(|| Error::corruption("write-cf value"))?;
+                return Ok(Some((commit_ts, start_ts)));
+            }
+            let Some(older) = commit_ts.checked_sub(1) else { break };
+            from = encode_data_key(key, older);
+        }
+        Ok(None)
     }
 
     /// Prewrite conflict check: fail if `key` has a commit at or after `start_ts`, or another
@@ -248,7 +266,7 @@ impl Core {
             None => {}
         }
         if key == spec.primary {
-            let value = self.get_cf(Cf::Default, &crate::keys::encode_data_key(key, start_ts))?;
+            let value = self.get_cf(Cf::Default, &encode_data_key(key, start_ts))?;
             if value.as_deref() == Some(ROLLED_BACK) {
                 return Err(Error::conflict("the transaction was already rolled back"));
             }
@@ -258,22 +276,28 @@ impl Core {
 
     /// The smallest live CF key `>= from` across all levels, skipping tombstones.
     fn seek_cf(&self, cf: Cf, from: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-        let mut next = self.seek_entry(cf, from)?;
+        let mut next = self.seek_entry(cf, from, None)?;
         while let Some((mut key, value)) = next {
             if let MemValue::Put(value) = value {
                 return Ok(Some((key, value)));
             }
             key.push(0); // the smallest key after this one
-            next = self.seek_entry(cf, &key)?;
+            next = self.seek_entry(cf, &key, None)?;
         }
         Ok(None)
     }
 
     /// The smallest CF key `>= from` across all levels, tombstones included. The newest level wins
-    /// ties.
-    fn seek_entry(&self, cf: Cf, from: &[u8]) -> Result<Option<(Vec<u8>, MemValue)>> {
+    /// ties. With `hash`, SSTables that cannot hold that key are skipped, so only an entry of that
+    /// key can be trusted.
+    fn seek_entry(
+        &self,
+        cf: Cf,
+        from: &[u8],
+        hash: Option<u64>,
+    ) -> Result<Option<(Vec<u8>, MemValue)>> {
         // One candidate per level. A lower `rank` is a newer level and wins ties.
-        let _gate = self.read_gate.read();
+        let gate = self.read_gate.read();
         let mut cands: Vec<(Vec<u8>, MemValue, u64)> = Vec::new();
         let mut rank = 0u64;
 
@@ -291,14 +315,13 @@ impl Core {
                 rank += 1;
             }
         }
-        {
-            let ssts = self.sstables.lock();
-            for s in ssts.iter().rev() {
-                if let Some((k, v)) = s.seek(cf, from)? {
-                    cands.push((k, v, rank));
-                }
-                rank += 1;
+        let ssts = self.sstables.read().clone();
+        drop(gate);
+        for s in ssts.iter().rev().filter(|s| hash.is_none_or(|h| s.may_contain(h))) {
+            if let Some((k, v)) = s.seek(cf, from)? {
+                cands.push((k, v, rank));
             }
+            rank += 1;
         }
         Ok(cands
             .into_iter()
@@ -312,7 +335,7 @@ impl Core {
     fn range_cf(&self, cf: Cf, start: &[u8], end: &[u8]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
         let (ssts, memtables) = {
             let _gate = self.read_gate.read();
-            let ssts = self.sstables.lock().clone();
+            let ssts = self.sstables.read().clone();
             let mut memtables = self.immutable.lock().clone();
             memtables.push(self.active.read().clone());
             (ssts, memtables)
@@ -320,7 +343,7 @@ impl Core {
 
         // Oldest level first, so newer entries overwrite.
         let mut merged = BTreeMap::new();
-        for s in ssts {
+        for s in ssts.iter() {
             merged.extend(s.range(cf, start, end)?);
         }
         for m in memtables {
@@ -376,7 +399,7 @@ impl Core {
             write_sst(&path, &frozen)?; // slow I/O, so outside the gate
             let reader = Arc::new(SstReader::open(&path, n)?);
             let _gate = self.read_gate.write();
-            self.sstables.lock().push(reader);
+            Arc::make_mut(&mut *self.sstables.write()).push(reader);
         }
         self.last_flushed_seq.fetch_max(frozen.max_seq(), Ordering::SeqCst);
         self.persist_manifest()?;
@@ -390,7 +413,7 @@ impl Core {
 
     fn persist_manifest(&self) -> Result<()> {
         let _g = self.manifest_lock.lock();
-        let sstables: Vec<u64> = self.sstables.lock().iter().map(|s| s.file_no()).collect();
+        let sstables: Vec<u64> = self.sstables.read().iter().map(|s| s.file_no()).collect();
         let m = Manifest {
             last_flushed_seq: self.last_flushed_seq.load(Ordering::SeqCst),
             sstables,
@@ -400,8 +423,8 @@ impl Core {
 
     /// Read a CF key across all levels. The newest entry wins, and a tombstone gives `None`.
     fn get_cf(&self, cf: Cf, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        // Held for the whole traversal so no batch applies mid-read.
-        let _gate = self.read_gate.read();
+        // Held until the SSTable list is taken, so no batch applies mid-read.
+        let gate = self.read_gate.read();
         let active = self.active.read().clone();
         if let Some(v) = active.get_cf(cf, key) {
             return Ok(v.into_present());
@@ -414,8 +437,10 @@ impl Core {
                 }
             }
         }
-        let ssts = self.sstables.lock();
-        for sst in ssts.iter().rev() {
+        let ssts = self.sstables.read().clone();
+        drop(gate);
+        let hash = key_hash(cf, key);
+        for sst in ssts.iter().rev().filter(|s| s.may_contain(hash)) {
             if let Some(v) = sst.get(cf, key)? {
                 return Ok(v.into_present());
             }
@@ -457,10 +482,7 @@ fn write_sst(path: &Path, mem: &Memtable) -> Result<()> {
     let mut w = SstWriter::create(path)?;
     for cf in Cf::ALL {
         for (k, v) in mem.iter_cf(cf) {
-            let mut sk = Vec::with_capacity(1 + k.len());
-            sk.push(cf as u8);
-            sk.extend_from_slice(&k);
-            w.add(&sk, &v.encode())?;
+            w.add(cf, &k, &v.encode())?;
         }
     }
     w.finish()
@@ -606,7 +628,7 @@ impl Engine {
             opts,
             active: RwLock::new(active),
             immutable: Mutex::new(Vec::new()),
-            sstables: Mutex::new(sstables),
+            sstables: RwLock::new(Arc::new(sstables)),
             wal: Mutex::new(wal),
             seq: AtomicU64::new(max_seq),
             last_flushed_seq: AtomicU64::new(last_flushed),
@@ -663,6 +685,11 @@ impl Engine {
     /// When `key` was last committed, or `None` if it never was.
     pub fn newest_commit_ts(&self, key: &[u8]) -> Result<Option<u64>> {
         self.core.newest_commit_ts(key)
+    }
+
+    /// `(commit_ts, start_ts)` of `key`'s newest commit with `commit_ts <= max_ts`.
+    pub(crate) fn newest_commit(&self, key: &[u8], max_ts: u64) -> Result<Option<(u64, u64)>> {
+        self.core.newest_commit(key, max_ts)
     }
 
     /// Apply an atomic batch and return its log sequence number. Blocks until it is fsync'd.
@@ -750,7 +777,7 @@ impl Engine {
     }
 
     pub fn sstable_count(&self) -> usize {
-        self.core.sstables.lock().len()
+        self.core.sstables.read().len()
     }
 }
 
@@ -767,6 +794,9 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::Value;
+    use crate::options::FsyncMode;
+    use crate::sstable::writer::{FOOTER_LEN, FOOTER_MAGIC_V1};
     use crate::batch::WriteBatch;
 
     fn open_tmp() -> (tempfile::TempDir, Engine) {
@@ -858,5 +888,143 @@ mod tests {
 
         assert!(eng.sstable_count() >= 2);
         assert_eq!(eng.get_cf_raw(Cf::Default, b"k").unwrap(), None, "newer tombstone must win");
+    }
+
+    /// Commit `value` to `key` as a transaction that started just before `commit_ts`.
+    fn commit(eng: &Engine, key: &[u8], commit_ts: u64, value: &[u8]) {
+        let mut b = WriteBatch::new();
+        b.put(Cf::Default, encode_data_key(key, commit_ts - 1), Value::Put(value.to_vec()).encode());
+        b.put(Cf::Write, encode_data_key(key, commit_ts), (commit_ts - 1).to_be_bytes().to_vec());
+        eng.write(b).unwrap();
+    }
+
+    fn small_engine(dir: &Path) -> Engine {
+        let opts = Options::new(dir).with_memtable_threshold(1024).with_fsync_mode(FsyncMode::None);
+        Engine::open(opts).unwrap()
+    }
+
+    /// Rewrite an SSTable as the first format, which had no filter block.
+    fn strip_filter(path: &Path) {
+        let file = std::fs::read(path).unwrap();
+        let footer = &file[file.len() - FOOTER_LEN..];
+        let index_offset = u64::from_be_bytes(footer[..8].try_into().unwrap()) as usize;
+        let index_len = u32::from_be_bytes(footer[8..12].try_into().unwrap()) as usize;
+        let mut old = file[..index_offset + index_len].to_vec();
+        old.extend_from_slice(&footer[..12]);
+        old.extend_from_slice(&FOOTER_MAGIC_V1.to_be_bytes());
+        std::fs::write(path, old).unwrap();
+    }
+
+    /// Random commits, deletes of commit records and flushes, checked against a map at random
+    /// timestamps. Then again after a restart, with half of the files in the older format.
+    #[test]
+    fn version_reads_match_a_model_across_sstables_and_file_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut model = BTreeMap::new();
+        let mut seed = 7u64;
+        let mut random = |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        // `k1`, `k10` and a key with a zero byte sort next to each other.
+        let keys: Vec<Vec<u8>> =
+            (0..40).map(|i| format!("k{i}").into_bytes()).chain([b"k1\0".to_vec()]).collect();
+
+        let mut check = |eng: &Engine, model: &BTreeMap<(usize, u64), Vec<u8>>| {
+            for _ in 0..2000 {
+                let (k, ts) = (random(41) as usize, random(1100));
+                let want = model.range((k, 0)..=(k, ts)).next_back();
+                let newest = eng.newest_commit(&keys[k], ts).unwrap();
+                assert_eq!(newest.map(|(ts, _)| ts), want.map(|((_, ts), _)| *ts), "key {k} at {ts}");
+                assert_eq!(eng.mvcc_get(&keys[k], ts).unwrap().as_ref(), want.map(|(_, v)| v));
+            }
+            assert_eq!(eng.mvcc_get(b"absent", 1100).unwrap(), None);
+        };
+
+        let eng = small_engine(dir.path());
+        let mut state = 99u64;
+        for ts in 1..1000u64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let k = ((state >> 33) % 40 + (state >> 60 == 0) as u64) as usize;
+            commit(&eng, &keys[k], ts, &ts.to_be_bytes());
+            model.insert((k, ts), ts.to_be_bytes().to_vec());
+            if ts % 5 == 0 {
+                let gone = model.keys().nth((state >> 40) as usize % model.len()).copied().unwrap();
+                let mut b = WriteBatch::new();
+                b.delete(Cf::Write, encode_data_key(&keys[gone.0], gone.1));
+                eng.write(b).unwrap();
+                model.remove(&gone);
+            }
+        }
+        assert!(eng.sstable_count() > 20);
+        check(&eng, &model);
+        drop(eng);
+
+        for (n, path) in list_numbered(dir.path(), ".sst").unwrap() {
+            if n % 2 == 0 {
+                strip_filter(&path);
+            }
+        }
+        check(&small_engine(dir.path()), &model);
+    }
+
+    #[test]
+    fn filters_skip_other_keys_and_damage_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1.sst");
+        let mem = Memtable::new();
+        let mut b = WriteBatch::new();
+        b.put(Cf::Lock, b"here".to_vec(), b"v".to_vec());
+        mem.apply(1, &b);
+        write_sst(&path, &mem).unwrap();
+
+        let sst = SstReader::open(&path, 1).unwrap();
+        assert!(sst.may_contain(key_hash(Cf::Lock, b"here")));
+        assert!(!sst.may_contain(key_hash(Cf::Lock, b"absent")));
+
+        let mut file = std::fs::read(&path).unwrap();
+        let in_filter = file.len() - FOOTER_LEN - 5;
+        file[in_filter] ^= 1;
+        std::fs::write(&path, file).unwrap();
+        assert!(matches!(SstReader::open(&path, 1), Err(Error::Corruption(_))));
+    }
+
+    /// Readers do not hold the gate while they read files, so a flush can finish mid-read. Taking
+    /// the SSTable list before searching the memtables would then miss what the flush moved.
+    #[test]
+    fn reads_never_miss_a_commit_while_memtables_flush() {
+        const COMMITS: u64 = 1000;
+        let dir = tempfile::tempdir().unwrap();
+        let eng = small_engine(dir.path());
+        let committed = AtomicU64::new(0);
+        thread::scope(|s| {
+            for r in 0..4u64 {
+                let (eng, committed) = (&eng, &committed);
+                s.spawn(move || {
+                    let mut back = r;
+                    loop {
+                        let last = committed.load(Ordering::SeqCst);
+                        // A recent commit is the likeliest to be moving from memtable to file.
+                        back = (back + 1) % 12;
+                        if last > back {
+                            let ts = last - back;
+                            let key = (ts % 50).to_be_bytes();
+                            let value = eng.get_cf_raw(Cf::Default, &encode_data_key(&key, ts - 1));
+                            assert!(value.unwrap().is_some(), "the value of commit {ts} is missing");
+                            let got = eng.mvcc_get(&key, ts).unwrap();
+                            assert_eq!(got, Some(ts.to_be_bytes().to_vec()), "commit {ts}");
+                        }
+                        if last == COMMITS {
+                            break;
+                        }
+                    }
+                });
+            }
+            for ts in 1..=COMMITS {
+                commit(&eng, &(ts % 50).to_be_bytes(), ts, &ts.to_be_bytes());
+                committed.store(ts, Ordering::SeqCst);
+            }
+        });
+        assert!(eng.sstable_count() > 20);
     }
 }

@@ -1,5 +1,5 @@
-//! SSTable reader. The footer and index are loaded at `open`. Data blocks are read on demand with
-//! `pread` and CRC-checked each time.
+//! SSTable reader. The footer, index and filter are loaded at `open`. Data blocks are read on
+//! demand with `pread` and CRC-checked each time.
 
 use std::cmp::Ordering;
 use std::fs::File;
@@ -10,7 +10,8 @@ use crate::error::{Error, Result};
 use crate::keys::Cf;
 use crate::memtable::MemValue;
 use crate::sstable::block;
-use crate::sstable::writer::{FOOTER_LEN, FOOTER_MAGIC};
+use crate::sstable::filter::Filter;
+use crate::sstable::writer::{FOOTER_LEN, FOOTER_MAGIC, FOOTER_MAGIC_V1};
 
 struct IndexEntry {
     first_key: Vec<u8>,
@@ -21,6 +22,8 @@ struct IndexEntry {
 pub struct SstReader {
     file: File,
     index: Vec<IndexEntry>,
+    /// `None` for a file written before filters existed.
+    filter: Option<Filter>,
     file_no: u64,
 }
 
@@ -36,7 +39,7 @@ impl SstReader {
         let index_offset = u64::from_be_bytes(footer[0..8].try_into().unwrap());
         let index_len = u32::from_be_bytes(footer[8..12].try_into().unwrap());
         let magic = u64::from_be_bytes(footer[12..20].try_into().unwrap());
-        if magic != FOOTER_MAGIC {
+        if magic != FOOTER_MAGIC && magic != FOOTER_MAGIC_V1 {
             return Err(Error::corruption("bad sstable magic"));
         }
 
@@ -66,7 +69,30 @@ impl SstReader {
             index.push(IndexEntry { first_key, offset, len });
         }
 
-        Ok(SstReader { file, index, file_no })
+        let filter = if magic == FOOTER_MAGIC {
+            let start = index_offset + index_len as u64;
+            let len = (file_len - FOOTER_LEN as u64)
+                .checked_sub(start + 4)
+                .ok_or_else(|| Error::corruption("sstable filter too small"))?;
+            let mut bits = vec![0u8; len as usize];
+            file.read_exact_at(&mut bits, start)?;
+            let mut crc = [0u8; 4];
+            file.read_exact_at(&mut crc, start + len)?;
+            if crc32c::crc32c(&bits) != u32::from_be_bytes(crc) {
+                return Err(Error::corruption("sstable filter crc mismatch"));
+            }
+            Some(Filter::from_bytes(bits).ok_or_else(|| Error::corruption("empty sstable filter"))?)
+        } else {
+            None
+        };
+
+        Ok(SstReader { file, index, filter, file_no })
+    }
+
+    /// Whether this table can hold the key with this hash (see `filter::key_hash`). `false` is
+    /// certain.
+    pub fn may_contain(&self, hash: u64) -> bool {
+        self.filter.as_ref().is_none_or(|f| f.may_contain(hash))
     }
 
     pub fn file_no(&self) -> u64 {
