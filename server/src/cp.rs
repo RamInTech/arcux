@@ -12,15 +12,13 @@ use crate::wire::*;
 use crate::{run_blocking, AppState};
 
 impl AppState {
-    /// The Raft group serving `key`, or `None` if this node hosts no group for the key's region.
     pub(crate) fn group_for(&self, key: &[u8]) -> Option<RaftGroup> {
         let mr = self.raft.as_ref()?;
         let region = self.regions.route(key)?;
         mr.group(region.id)
     }
 
-    /// The Raft group serving every key in `keys`. They must share a region: a region's data may only
-    /// change through its own log, or its replicas would drift apart.
+    /// The keys must share a region: its data may only change through its own log.
     pub(crate) fn group_for_all<'a>(&self, mut keys: impl Iterator<Item = &'a Vec<u8>>) -> Result<RaftGroup, KeyError> {
         let first = keys.next().ok_or_else(|| invalid("no keys"))?;
         let region = self.regions.route(first).ok_or_else(|| region_stale(0))?;
@@ -30,9 +28,8 @@ impl AppState {
         self.group_for(first).ok_or_else(|| region_stale(0))
     }
 
-    /// Replicate a single-key write through the Raft log as an already-committed batch, with no
-    /// lock. It returns once the write is committed by a majority and applied on this leader.
-    /// Returns `(commit_ts, error)`; `commit_ts` is 0 on error.
+    /// Replicate a single-key write as an already-committed batch, with no lock. Returns
+    /// `(commit_ts, error)`, with `commit_ts` 0 on error.
     pub(crate) async fn replicated_autocommit(
         &self,
         group: &RaftGroup,
@@ -44,10 +41,9 @@ impl AppState {
         }
         let clock = self.clock();
         let in_flight = self.in_flight.clone();
-        // This path takes no lock, so register the write until it resolves. Otherwise a transaction
-        // could read past it, write the same key, and silently overwrite it. Register at
-        // `start_ts`, before asking for `commit_ts`, so no reader can get a later timestamp without
-        // seeing the registration.
+        // This path takes no lock, so register the write or a transaction could read past it and
+        // overwrite it. Register before asking for `commit_ts`, so no reader can get a later
+        // timestamp without seeing it.
         let (commit_ts, data, guard) = run_blocking(move || {
             let start_ts = clock.now()?;
             let guard = in_flight.register(key.clone(), start_ts);
@@ -64,8 +60,7 @@ impl AppState {
         }
     }
 
-    /// Replicate a transaction prewrite. Conflicts are checked when the command applies on each
-    /// replica. Returns the first key error, or `None` if every key was prewritten.
+    /// Conflicts are checked when the command applies. Returns the first key error, if any.
     pub(crate) async fn replicated_prewrite(
         &self,
         group: &RaftGroup,
@@ -89,8 +84,8 @@ impl AppState {
         }
     }
 
-    /// Replicate a transaction commit. The leader picks `commit_ts` so that every replica commits
-    /// at the same timestamp. Returns `(commit_ts, error)`; `commit_ts` is 0 on error.
+    /// The leader picks `commit_ts`, so every replica commits at the same one. Returns `(commit_ts,
+    /// error)`.
     pub(crate) async fn replicated_commit(
         &self,
         group: &RaftGroup,
@@ -121,8 +116,7 @@ impl AppState {
         }
     }
 
-    /// Replicate a lock resolution: roll `keys` forward to `commit_ts`, or back if it is 0. Safe to
-    /// retry, because each key is checked when the command applies.
+    /// Roll `keys` forward to `commit_ts`, or back if it is 0. Safe to retry.
     pub(crate) async fn replicated_resolve(
         &self,
         group: &RaftGroup,
@@ -142,9 +136,8 @@ impl AppState {
         }
     }
 
-    /// Report the fate of the transaction whose primary key is `primary`; `group` must be the
-    /// primary's region. An expired lock is first rolled back through Raft, which prevents a late
-    /// commit.
+    /// `group` must be the primary's region. An expired lock is first rolled back through Raft,
+    /// which prevents a late commit.
     pub(crate) async fn check_txn_status(
         &self,
         group: &RaftGroup,
@@ -164,9 +157,7 @@ impl AppState {
         match peek {
             TxnStatus::Committed(commit_ts) => Ok(committed_status(commit_ts)),
             TxnStatus::Locked { ttl } if now_ts <= ttl => Ok(locked_status(ttl)),
-            // Expired or already dead: roll back through the log, then look again. The rollback
-            // does nothing if the transaction committed first, so the second look reports the true
-            // fate.
+            // Roll back through the log, then look again: the transaction may have committed first.
             TxnStatus::Locked { .. } | TxnStatus::RolledBack => {
                 match self.replicated_resolve(group, vec![primary.clone()], start_ts, 0).await? {
                     None => {}
@@ -184,9 +175,7 @@ impl AppState {
         }
     }
 
-    /// Describe `key`'s current lock as a `Locked` key-error. Resolving a lock is a write that must
-    /// go through Raft, so the reader gets the primary and `start_ts` it needs to drive
-    /// `ResolveLock`. `None` means the lock is already gone.
+    /// Tells the reader which transaction to resolve. `None` means the lock is already gone.
     pub(crate) async fn locked_key_error(&self, key: &[u8]) -> Result<Option<KeyError>, Status> {
         let engine = self.engine.clone();
         let (key, k) = (key.to_vec(), key.to_vec());
@@ -196,9 +185,8 @@ impl AppState {
         Ok(lock.and_then(|b| Lock::decode(&b)).map(|l| locked(key, l)))
     }
 
-    /// Wait for any fast-path write in `[start, end)` that may belong in a read at `read_ts` but
-    /// has not applied yet. After about 2 s it returns `unavailable`, and the caller should
-    /// retry.
+    /// Wait for any fast-path write in `[start, end)` that a read at `read_ts` may need to see.
+    /// Returns `unavailable` after about 2 s, and the caller should retry.
     pub(crate) async fn await_in_flight(&self, start: &[u8], end: &[u8], read_ts: u64) -> Result<(), Status> {
         if !self.in_flight.blocks_read(start, end, read_ts) {
             return Ok(());

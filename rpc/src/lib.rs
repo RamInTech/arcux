@@ -1,5 +1,4 @@
-//! The arcux wire contract: generated gRPC types for the kv, raft and pd services, shared by server
-//! and client. Field numbers are append-only, and removed fields are `reserved`.
+//! The arcux wire contract: generated gRPC types shared by server and client.
 
 /// Wire-contract version. Bump it for each schema change, which must be append-only so older peers
 /// stay compatible.
@@ -29,17 +28,14 @@
 /// - v24: `kv.SplitRegion`, `kv.MergeRegion` and `pd.ListRegions` removed; nothing called them.
 pub const VERSION: u32 = 24;
 
-/// The transactional + autocommit KV surface, plus the internal node-to-node RPCs.
 pub mod kv {
     tonic::include_proto!("kv");
 }
 
-/// Raft RPCs, spoken between data nodes and between PD replicas.
 pub mod raft {
     tonic::include_proto!("raft");
 }
 
-/// Placement Driver RPCs: timestamps, heartbeats, routing and the table catalog.
 pub mod pd {
     tonic::include_proto!("pd");
 }

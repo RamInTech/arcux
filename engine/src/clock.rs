@@ -1,7 +1,4 @@
-//! An in-process timestamp source, for an engine used without the Placement Driver.
-//!
-//! Each [`Tso::now`] is strictly larger than the last, so a `commit_ts` taken after its `start_ts`
-//! is always greater. Percolator's snapshot isolation depends on this.
+//! A local timestamp source: each [`Tso::now`] is larger than the last.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,7 +8,7 @@ pub struct Tso {
 }
 
 impl Tso {
-    /// Starts at 1; 0 is reserved as "before everything".
+    /// 0 is reserved as "before everything".
     pub fn new() -> Tso {
         Tso { next: AtomicU64::new(1) }
     }

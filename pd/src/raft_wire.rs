@@ -1,16 +1,7 @@
 //! Raft over gRPC: the client side, and conversions between core messages and `raft.proto`. Shared
-//! by PD's own group and the data nodes' region groups.
+//! by PD and the data nodes.
 //!
-//! The core ([`arcux_raft`]) is transport-free; this is the only module that maps its [`Message`]
-//! and [`Entry`] to the wire.
-//!
-//! - **Server side**: a request becomes a [`Message`] to `step`, and the node's reply becomes the
-//!   response.
-//! - **Sender side**: an outbound [`Message`] becomes a request, and the response becomes a
-//!   [`Message`] to `step` back in.
-//!
-//! `term` is always the sender's term. The proto does not carry the receiver's id, so the caller
-//! supplies it (`self_id` / `peer`).
+//! The proto does not carry the receiver's id, so the caller supplies it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,21 +14,18 @@ use arcux_rpc::raft::raft_service_client::RaftServiceClient;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tonic::transport::Channel;
 
-/// PD's fixed Raft group id. PD nodes serve only this group, so it cannot collide with a region's.
+/// PD nodes serve only this group, so it cannot collide with a region's.
 pub const PD_GROUP_ID: u64 = 0;
 
-/// Deadlines on calls to a peer. A frozen peer accepts connections but never answers, so without
-/// one the tasks waiting for it pile up forever. Giving up is safe: the next heartbeat carries the
-/// same state. A snapshot holds a whole region, so it gets far longer.
+/// A frozen peer accepts connections but never answers, so calls need a deadline. A snapshot holds
+/// a whole region, so it gets far longer.
 const RPC_TIMEOUT: Duration = Duration::from_secs(1);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Peer id → its address and client. Shared with [`run_sender`], so a peer can be added or moved
-/// while the group runs.
+/// Peer id → its address and client. Shared, so a peer can change while the group runs.
 pub type Peers = Arc<Mutex<HashMap<u64, (String, RaftServiceClient<Channel>)>>>;
 
-/// Make `peer` reachable at `address`. Connects on first use.
 pub fn set_peer(peers: &Peers, peer: u64, address: &str) {
     let mut peers = peers.lock().unwrap();
     if peers.get(&peer).is_some_and(|(known, _)| known == address) {
@@ -55,11 +43,9 @@ pub fn set_peer(peers: &Peers, peer: u64, address: &str) {
 /// Set while a group's tick waits in its queue.
 pub type TickQueued = Arc<AtomicBool>;
 
-/// Call `send` once per `period` until it returns `false`, skipping ticks while one is still queued.
-///
-/// A group stuck in a slow fsync would otherwise find a pile of ticks, take them for a long silence
-/// from its leader, and start an election before reading the messages behind them. The group must
-/// clear `queued` when it takes the tick.
+/// Call `send` once per `period` until it returns `false`, skipping ticks while one is queued.
+/// After a slow fsync, a pile of ticks would look like a long silence from the leader and start an
+/// election. The group must clear `queued` when it takes the tick.
 pub async fn run_ticker(period: Duration, queued: TickQueued, send: impl Fn() -> bool) {
     let mut interval = tokio::time::interval(period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -71,16 +57,15 @@ pub async fn run_ticker(period: Duration, queued: TickQueued, send: impl Fn() ->
     }
 }
 
-/// Ship a group's outbound messages and hand each peer's answer to `on_reply`. Each call has its own
-/// task, so a slow peer never blocks the others; the core tolerates the reordering and duplication.
+/// Each call has its own task, so a slow peer never blocks the others. The core tolerates the
+/// reordering and duplication.
 pub async fn run_sender(
     group_id: u64,
     peers: Peers,
     mut outbound: UnboundedReceiver<Message>,
     on_reply: impl Fn(Message) + Clone + Send + 'static,
 ) {
-    // Peers being sent a snapshot. The core sends it again if the answer is slow, but a second copy
-    // would only slow down the first.
+    // A second copy of a snapshot would only slow down the first.
     let installing: Arc<Mutex<HashSet<u64>>> = Arc::default();
     while let Some(m) = outbound.recv().await {
         let peer = m.to;
@@ -103,8 +88,7 @@ pub async fn run_sender(
     }
 }
 
-/// Send one outbound message as its RPC. Returns the peer's answer as a message to `step` back in,
-/// or `None` if the call failed or has no answer.
+/// Returns the peer's answer as a message to `step` back in, if there is one.
 async fn exchange(
     mut client: RaftServiceClient<Channel>,
     m: &Message,
@@ -118,7 +102,6 @@ async fn exchange(
         }
         MessageBody::AppendEntries { .. } => {
             let resp = client.append_entries(append_request(m, group_id)).await.ok()?;
-            // Server-streaming: the first message is the follower's reply.
             let first = resp.into_inner().message().await.ok()??;
             Some(append_response_to_msg(&first, peer, self_id))
         }
@@ -131,19 +114,16 @@ async fn exchange(
                 *last_included_index,
             ))
         }
-        // No answer to feed back: the target's election is the visible effect.
         MessageBody::TimeoutNow => {
             let _ = client.timeout_now(timeout_now_request(m, group_id)).await;
             None
         }
-        // Responses are returned by the RPCs above, never sent outbound.
         MessageBody::RequestVoteResp { .. }
         | MessageBody::AppendEntriesResp { .. }
         | MessageBody::InstallSnapshotResp { .. } => None,
     }
 }
 
-/// Whether `b` answers an RPC, so it is returned by that RPC and not sent on its own.
 pub fn is_response(b: &MessageBody) -> bool {
     matches!(
         b,
@@ -153,7 +133,6 @@ pub fn is_response(b: &MessageBody) -> bool {
     )
 }
 
-/// `entry_type` codes in `raft.proto`.
 const ENTRY_NORMAL: u32 = 0;
 const ENTRY_CONF_CHANGE: u32 = 1;
 
@@ -174,9 +153,7 @@ fn entry_from_proto(p: &raft::LogEntry) -> Entry {
     Entry { term: p.term, index: p.index, entry_type, data: p.data.clone() }
 }
 
-// ---- outbound Message → request (sender side) ----------------------------------------
-// Each request carries `group_id` so the receiver can route it to the region's group. These
-// functions panic if the message is not the matching variant.
+// These functions panic if the message is not the matching variant.
 
 pub fn vote_request(m: &Message, group_id: u64) -> raft::RequestVoteRequest {
     match &m.body {
@@ -247,8 +224,6 @@ pub fn timeout_now_request(m: &Message, group_id: u64) -> raft::TimeoutNowReques
     }
 }
 
-// ---- inbound request → Message (server side) -----------------------------------------
-
 pub fn vote_request_to_msg(req: &raft::RequestVoteRequest, self_id: u64) -> Message {
     Message {
         from: req.candidate_id,
@@ -296,8 +271,6 @@ pub fn timeout_now_request_to_msg(req: &raft::TimeoutNowRequest, self_id: u64) -
     Message { from: req.leader_id, to: self_id, term: req.term, body: MessageBody::TimeoutNow }
 }
 
-// ---- reply Message → response (server side) ------------------------------------------
-
 /// A missing or unexpected reply becomes "not granted".
 pub fn vote_response(reply: Option<&Message>) -> raft::RequestVoteResponse {
     match reply.map(|m| (&m.body, m.term)) {
@@ -322,13 +295,10 @@ pub fn append_response(reply: Option<&Message>) -> raft::AppendEntriesResponse {
     }
 }
 
-/// The response carries only `term`. The sender already knows the match index: it is the
-/// `last_included_index` it sent.
+/// The sender already knows the match index: it is the `last_included_index` it sent.
 pub fn install_snapshot_response(reply: Option<&Message>) -> raft::InstallSnapshotResponse {
     raft::InstallSnapshotResponse { term: reply.map(|m| m.term).unwrap_or(0) }
 }
-
-// ---- response → Message (sender side, fed back in) -----------------------------------
 
 /// `pre` tells whether the request was a pre-vote; the response does not repeat it.
 pub fn vote_response_to_msg(resp: &raft::RequestVoteResponse, peer: u64, self_id: u64, pre: bool) -> Message {
@@ -357,8 +327,6 @@ pub fn append_response_to_msg(
     }
 }
 
-/// Rebuild the follower's snapshot ack. `sent_index` is the `last_included_index` that was sent,
-/// which is now the follower's `match_index`.
 pub fn install_snapshot_response_to_msg(
     resp: &raft::InstallSnapshotResponse,
     peer: u64,
@@ -431,7 +399,6 @@ mod tests {
         assert_eq!((req.leader_id, req.last_included_index, req.group_id), (1, 42, 3));
         assert_eq!(install_snapshot_request_to_msg(&req, 2), out);
 
-        // The reply carries only `term`; the sender restores match_index = 42.
         let reply = Message {
             from: 2,
             to: 1,
@@ -457,7 +424,6 @@ mod tests {
         assert_eq!(back, reply);
     }
 
-    /// A peer that takes longer than [`RPC_TIMEOUT`] to install a snapshot, and counts them.
     #[derive(Clone, Default)]
     struct SlowPeer(Arc<Mutex<usize>>);
 
@@ -493,7 +459,6 @@ mod tests {
         }
     }
 
-    /// A snapshot gets longer than other calls, and is not sent twice at once.
     #[tokio::test]
     async fn a_slow_snapshot_is_waited_for_and_not_duplicated() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

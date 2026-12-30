@@ -1,25 +1,18 @@
-//! The replicated command model: what a Raft log entry carries.
-//!
-//! An entry carries the Percolator step itself, not its result. The conflict check runs at apply
-//! time, and every replica reaches the same answer because all apply the same log in order.
-//!
-//! An empty entry (the election no-op) is not a command; the apply function skips it.
+//! What a Raft log entry carries: the Percolator step itself, not its result. Every replica checks
+//! conflicts at apply time and reaches the same answer.
 
 use arcux_engine::encoding::{get_length_prefixed, put_length_prefixed};
 use arcux_engine::{Mutation, Value, WriteBatch};
 
 pub enum Command {
-    /// The fast path: an already committed single-key write, applied as is.
+    /// An already committed single-key write, applied as is.
     Autocommit(WriteBatch),
-    /// Percolator phase 1: conflict-check, lock and stage every mutation at `start_ts`. `primary`
-    /// may live in another region.
+    /// `primary` may live in another region.
     Prewrite { mutations: Vec<Mutation>, primary: Vec<u8>, start_ts: u64, ttl: u64 },
-    /// Percolator phase 2: write the commit records and drop the locks. The leader picks
-    /// `commit_ts` so every replica commits at the same timestamp.
+    /// The leader picks `commit_ts`, so every replica commits at the same timestamp.
     Commit { primary: Vec<u8>, keys: Vec<Vec<u8>>, start_ts: u64, commit_ts: u64 },
-    /// Resolve locks: roll each key forward to `commit_ts`, or back if `commit_ts == 0`. Only
-    /// touches locks still owned by `start_ts`, so replay is safe. Runs in the log of the keys' own
-    /// region.
+    /// Roll each key forward to `commit_ts`, or back if it is 0. Only touches locks still owned by
+    /// `start_ts`, so replay is safe.
     Resolve { keys: Vec<Vec<u8>>, start_ts: u64, commit_ts: u64 },
 }
 
@@ -70,7 +63,6 @@ impl Command {
         buf
     }
 
-    /// Inverse of [`encode`](Self::encode); `None` on malformed input.
     pub fn decode(buf: &[u8]) -> Option<Command> {
         let (&tag, rest) = buf.split_first()?;
         let mut pos = 0;
@@ -134,7 +126,6 @@ mod tests {
     use super::*;
     use arcux_engine::Cf;
 
-    /// Compares encodings, because the engine types don't all implement `PartialEq`.
     fn assert_round_trips(cmd: Command) {
         let bytes = cmd.encode();
         let decoded = Command::decode(&bytes).expect("decode");
@@ -176,7 +167,6 @@ mod tests {
             start_ts: 42,
             commit_ts: 50,
         });
-        // Rollback form.
         assert_round_trips(Command::Resolve { keys: vec![b"x".to_vec()], start_ts: 7, commit_ts: 0 });
     }
 

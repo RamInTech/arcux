@@ -1,15 +1,8 @@
-//! `WalStorage`: a durable [`arcux_raft::Storage`] for the data nodes' region groups and for PD.
+//! `WalStorage`: a durable [`arcux_raft::Storage`] for the data nodes and PD.
 //!
-//! It is a separate crate because `server` depends on `pd`, so neither can own it, while `raft`
-//! stays free of dependencies and `engine` knows nothing of Raft.
-//!
-//! Every write except `append_unsynced` is `fsync`ed before returning, because Raft must not reply
-//! before its state is durable. A failed write panics: the trait cannot return an error, and the
-//! node must not continue as if the write had succeeded.
-//!
-//! - Log: records in the engine's WAL format (CRC32C-checked, torn tail recoverable). The record
-//!   `seq` is the entry's index.
-//! - Hard state and snapshot: small files replaced atomically (temp file, `fsync`, rename).
+//! The log uses the engine's WAL format, with the entry's index as `seq`. Every write except
+//! `append_unsynced` is fsynced before returning. A failed write panics, because the node must not
+//! continue as if it had succeeded.
 
 use std::fs::File;
 use std::io;
@@ -23,12 +16,9 @@ use arcux_raft::{Entry, EntryType, HardState, Snapshot, Storage};
 const LOG_FILE: &str = "raft.log";
 const HARDSTATE_FILE: &str = "raft.hardstate";
 const SNAPSHOT_FILE: &str = "raft.snapshot";
-/// Raft needs a real flush before it acts on a write.
 const SYNC: FsyncMode = FsyncMode::Fsync;
 
-/// A durable Raft `Storage`. `log`, `hard` and `snap` mirror the files for fast reads. After
-/// compaction the log file holds only entries above `snap.last_included_index`, still under their
-/// absolute indices.
+/// The fields mirror the files for fast reads.
 pub struct WalStorage {
     dir: PathBuf,
     hard: HardState,
@@ -38,23 +28,21 @@ pub struct WalStorage {
 }
 
 impl WalStorage {
-    /// Open the store under `dir`, creating it if absent, and recover term, vote, snapshot and log.
-    /// A torn tail from a crash mid-append is discarded; it was never acknowledged. Any other damage
-    /// is an error: a node that forgot its vote or its log could help elect two leaders.
+    /// Discards a torn tail, which was never acknowledged. Any other damage is an error: a node
+    /// that forgot its vote or log could help elect two leaders.
     pub fn open(dir: impl AsRef<Path>) -> io::Result<WalStorage> {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
         let log_path = dir.join(LOG_FILE);
 
-        // The snapshot fixes where the log starts. A crash between writing the snapshot and
-        // rewriting the log leaves old records at or below `base`, which replay skips.
+        // A crash between writing the snapshot and rewriting the log leaves old records, which
+        // replay skips.
         let snap = match read_optional(&dir.join(SNAPSHOT_FILE))? {
             Some(b) => Some(decode_snapshot(&b).ok_or_else(|| damaged(SNAPSHOT_FILE))?),
             None => None,
         };
         let base = snap.as_ref().map(|s| s.last_included_index).unwrap_or(0);
 
-        // Replay up to the first damaged record (the torn tail).
         let mut log = Vec::new();
         let mut valid_len = 0u64;
         if log_path.exists() {
@@ -73,7 +61,6 @@ impl WalStorage {
             }
             valid_len = reader.valid_len() as u64;
         }
-        // Cut off the torn tail so new appends start on a clean boundary.
         if log_path.exists() {
             let f = File::options().write(true).open(&log_path)?;
             f.set_len(valid_len)?;
@@ -91,7 +78,6 @@ impl WalStorage {
         Ok(WalStorage { dir, hard, log, snap, writer })
     }
 
-    /// The snapshot's `last_included_index`, or 0 if never compacted.
     fn base(&self) -> u64 {
         self.snap.as_ref().map(|s| s.last_included_index).unwrap_or(0)
     }
@@ -104,8 +90,6 @@ impl WalStorage {
         self.dir.join(HARDSTATE_FILE)
     }
 
-    /// Rewrite the log file from the in-memory `log`, through a temp file and rename, then reopen
-    /// it for appending.
     fn rewrite_log(&mut self) {
         let log_path = self.dir.join(LOG_FILE);
         let tmp = self.dir.join("raft.log.tmp");
@@ -115,7 +99,7 @@ impl WalStorage {
         }
         w.sync(SYNC).expect("sync rewritten raft log");
         std::fs::rename(&tmp, &log_path).expect("rename rewritten raft log");
-        // Or a power cut could bring back the old file, without the entries appended to the new one.
+        // Or a power cut could bring back the old file and lose newer entries.
         sync_dir(&self.dir);
         self.writer = WalWriter::open_append(&log_path).expect("reopen raft log");
     }
@@ -205,8 +189,7 @@ impl Storage for WalStorage {
         let base = self.base();
         let drop = ((index - base) as usize).min(self.log.len());
         self.log.drain(0..drop);
-        // Persist the snapshot before shortening the log. After a crash in between, `open` skips
-        // the old records. The other order would lose entries.
+        // Snapshot first: shortening the log first could lose entries in a crash.
         self.snap = Some(Snapshot {
             last_included_index: index,
             last_included_term: term,
@@ -228,10 +211,7 @@ impl Storage for WalStorage {
     }
 }
 
-// ---- encoding helpers ----------------------------------------------------------------
-
-/// WAL record payload: `[term:u64 BE][entry_type:u8][data...]`. `entry_type` is 0 for normal, 1 for
-/// a config change. The index is the record's `seq`.
+/// `[term:u64 BE][entry_type:u8][data...]`. `entry_type` is 0 for normal, 1 for a config change.
 fn encode_entry(e: &Entry) -> Vec<u8> {
     let mut p = Vec::with_capacity(9 + e.data.len());
     p.extend_from_slice(&e.term.to_be_bytes());
@@ -252,7 +232,7 @@ fn decode_entry(index: u64, payload: &[u8]) -> Option<Entry> {
     Some(Entry { term, index, entry_type, data: payload[9..].to_vec() })
 }
 
-/// Hard state file: `[current_term:u64 BE][has_vote:u8][voted_for:u64 BE]`.
+/// `[current_term:u64 BE][has_vote:u8][voted_for:u64 BE]`.
 fn encode_hard_state(hs: &HardState) -> [u8; 17] {
     let mut b = [0u8; 17];
     b[..8].copy_from_slice(&hs.current_term.to_be_bytes());
@@ -273,8 +253,8 @@ fn decode_hard_state(b: &[u8]) -> Option<HardState> {
     Some(HardState { current_term, voted_for })
 }
 
-/// Snapshot file: `[last_included_index:u64 BE][last_included_term:u64 BE][nv:u32 BE]
-/// [voter:u64 BE * nv][nl:u32 BE][learner:u64 BE * nl][data...]`.
+/// `[last_included_index:u64][last_included_term:u64][nv:u32][voter:u64 * nv][nl:u32] [learner:u64
+/// * nl][data...]`, big-endian.
 fn encode_snapshot(s: &Snapshot) -> Vec<u8> {
     let mut b =
         Vec::with_capacity(24 + (s.conf_state.len() + s.learners.len()) * 8 + s.data.len());
@@ -356,7 +336,6 @@ mod tests {
             assert_eq!(s.term(0), Some(0), "the empty-log sentinel");
             assert_eq!(s.entries(1, 3).len(), 3);
         }
-        // Reopen to simulate a restart.
         let s = WalStorage::open(dir.path()).unwrap();
         assert_eq!(s.hard_state(), HardState { current_term: 7, voted_for: Some(3) });
         assert_eq!(s.last_index(), 3);
@@ -371,7 +350,6 @@ mod tests {
             s.append(&[entry(1, 1, b"a"), entry(1, 2, b"b"), entry(2, 3, b"c"), entry(2, 4, b"d")]);
             s.truncate_suffix(3);
             assert_eq!(s.last_index(), 2);
-            // Append again, as a follower does when it resolves a conflict.
             s.append(&[entry(5, 3, b"C")]);
             assert_eq!(s.term(3), Some(5));
         }
@@ -387,7 +365,6 @@ mod tests {
             let mut s = WalStorage::open(dir.path()).unwrap();
             s.append(&[entry(1, 1, b"a"), entry(1, 2, b"b"), entry(1, 3, b"c")]);
         }
-        // Simulate a crash mid-append with garbage after the last good record.
         {
             use std::io::Write;
             let mut f = File::options().append(true).open(dir.path().join(LOG_FILE)).unwrap();
@@ -424,7 +401,6 @@ mod tests {
             assert_eq!(s.entries(1, 4), vec![entry(2, 4, b"d")], "only the tail remains");
             assert_eq!(s.snapshot().unwrap().data, b"state@3");
         }
-        // Restart: the snapshot and the remaining tail both recover.
         let mut s = WalStorage::open(dir.path()).unwrap();
         assert_eq!(s.first_index(), 4);
         assert_eq!(s.last_index(), 4);
@@ -452,7 +428,6 @@ mod tests {
         {
             let mut s = WalStorage::open(dir.path()).unwrap();
             s.append(&[entry(1, 1, b"a"), entry(1, 2, b"b")]);
-            // Install a snapshot far ahead of the log.
             s.apply_snapshot(Snapshot {
                 last_included_index: 10,
                 last_included_term: 4,

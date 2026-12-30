@@ -1,11 +1,8 @@
-//! AP (always-available) replication: leaderless, HLC-stamped, Last-Writer-Wins.
+//! AP replication: leaderless and last-writer-wins.
 //!
-//! An AP region has no Raft group. The node a client reaches stamps the write with its
-//! [`Hlc`](crate::hlc::Hlc), applies it locally, sends it to the other replicas best-effort, and
-//! acks without waiting for them (W=1). Writes therefore succeed even when every peer is down.
-//!
-//! The HLC stamp is the MVCC version, so applying a write twice is harmless, and reads return the
-//! version with the highest stamp.
+//! The node a client reaches stamps the write with its [`Hlc`](crate::hlc::Hlc), applies it
+//! locally, sends it to the other replicas and acks without waiting (W=1). The stamp is the MVCC
+//! version, so applying a write twice is harmless.
 
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -21,12 +18,9 @@ use crate::apply::committed_batch;
 use crate::request_log::log_kv;
 use crate::{anti_entropy, run_blocking, AppState};
 
-/// Deadlines for calls to a peer, so one that hangs cannot hold tasks forever. A call may carry a
-/// lot of data during a repair.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A client that connects on first use. `None` if `addr` is not a valid URI.
 fn ap_client(addr: &str) -> Option<KvServiceClient<Channel>> {
     let endpoint = Channel::from_shared(addr.to_string()).ok()?;
     let channel = endpoint.connect_timeout(CONNECT_TIMEOUT).timeout(CALL_TIMEOUT).connect_lazy();
@@ -34,12 +28,10 @@ fn ap_client(addr: &str) -> Option<KvServiceClient<Channel>> {
     Some(KvServiceClient::new(channel).max_decoding_message_size(usize::MAX))
 }
 
-/// An AP region's lazy clients to its other replicas.
 struct ApRegion {
     peers: Vec<KvServiceClient<Channel>>,
 }
 
-/// The node's AP regions, keyed by region id. Regions can be added at runtime.
 pub struct ApReplication {
     regions: RwLock<HashMap<u64, ApRegion>>,
 }
@@ -49,7 +41,6 @@ impl ApReplication {
         ApReplication { regions: RwLock::new(HashMap::new()) }
     }
 
-    /// Register an AP region with its other replicas' addresses. Malformed addresses are skipped.
     pub fn insert(&self, region_id: u64, peer_addrs: &HashMap<u64, String>) {
         let peers = peer_addrs.values().filter_map(|addr| ap_client(addr)).collect();
         self.regions.write().unwrap().insert(region_id, ApRegion { peers });
@@ -63,13 +54,11 @@ impl ApReplication {
         self.regions.read().unwrap().keys().copied().collect()
     }
 
-    /// Clients for the region's other replicas. Empty if the region isn't hosted.
     pub fn peers_of(&self, region_id: u64) -> Vec<KvServiceClient<Channel>> {
         self.regions.read().unwrap().get(&region_id).map(|r| r.peers.clone()).unwrap_or_default()
     }
 
-    /// Send a write to the region's peers, each in its own task. Returns immediately; failures are
-    /// ignored.
+    /// Returns immediately; failures are ignored, because anti-entropy repairs them.
     pub fn fanout(&self, region_id: u64, key: Vec<u8>, value: Vec<u8>, is_delete: bool, hlc_ts: u64) {
         let peers = self.regions.read().unwrap().get(&region_id).map(|r| r.peers.clone());
         let Some(peers) = peers else { return };
@@ -95,23 +84,19 @@ impl Default for ApReplication {
     }
 }
 
-/// What an AP region's digest was computed from: the engine's sequence number and the region epoch.
+/// The engine's sequence number and the region epoch a digest was computed from.
 pub(crate) type DigestVersion = (u64, u64);
 
-/// How long an AP read waits for a peer's version before answering without it.
 const AP_READ_TIMEOUT: Duration = Duration::from_millis(500);
 
 impl AppState {
-    /// The id of the AP region serving `key`, or `None` if this node hosts no such region.
     pub(crate) fn ap_for(&self, key: &[u8]) -> Option<u64> {
         let ap = self.ap.as_ref()?;
         let region = self.regions.route(key)?;
         ap.hosts(region.id).then_some(region.id)
     }
 
-    /// Write to an AP region: stamp with the HLC, apply locally, then fan out to peers without
-    /// waiting. It succeeds after the local write alone (W=1), even with every peer down. Returns
-    /// the HLC timestamp, which is also the write's Last-Writer-Wins rank.
+    /// Succeeds after the local write alone. Returns the HLC timestamp.
     pub(crate) async fn ap_write(&self, region_id: u64, key: Vec<u8>, value: Value) -> Result<u64, Status> {
         let is_delete = value.is_delete();
         let raw_value = match &value {
@@ -121,8 +106,8 @@ impl AppState {
         let (engine, hlc, k) = (self.engine.clone(), self.hlc.clone(), key.clone());
         let ts = run_blocking(move || {
             let mut ts = hlc.now();
-            // The clock starts over with the process. If the wall clock moved back meanwhile, the
-            // new stamp would lose to the version already stored.
+            // The wall clock may have moved back since a restart. The new stamp would then lose to
+            // the version already stored.
             if let Some(newest) = engine.newest_commit_ts(&k)?.filter(|newest| *newest >= ts) {
                 hlc.observe(newest);
                 ts = hlc.now();
@@ -138,14 +123,13 @@ impl AppState {
         Ok(ts)
     }
 
-    /// Apply an AP version received from a peer, first moving our HLC past its timestamp. It is
-    /// idempotent, because the timestamp is part of the MVCC key.
+    /// Idempotent, because the timestamp is part of the MVCC key.
     pub(crate) async fn ap_apply(&self, key: Vec<u8>, value: Value, hlc_ts: u64) -> Result<(), Status> {
         self.hlc.observe(hlc_ts);
         let region_id = self.regions.route(&key).map(|r| r.id).unwrap_or(0);
         log_kv(&self.tables.snapshot(), region_id, self.node_id, "AP replicated (from peer)", &key, hlc_ts);
         let batch = committed_batch(&key, &value, hlc_ts, hlc_ts);
-        // The sender's copy is already durable, and is the one its client was promised.
+        // The sender's copy is already durable.
         let engine = Engine::without_sync(&self.engine);
         run_blocking(move || engine.write(batch))
             .await?
@@ -153,11 +137,8 @@ impl AppState {
         Ok(())
     }
 
-    /// Run one anti-entropy pass over every AP region hosted here. For each peer: compare Merkle
-    /// digests, fetch only the buckets that differ, and adopt the versions newer than ours.
-    ///
-    /// It only pulls, so it heals this node alone. The cluster converges because every node runs
-    /// it.
+    /// Run one anti-entropy pass over every AP region hosted here. It only pulls, so the cluster
+    /// converges because every node runs it.
     pub async fn reconcile_ap_once(&self) {
         let Some(ap) = &self.ap else { return };
         for region_id in ap.region_ids() {
@@ -197,8 +178,7 @@ impl AppState {
         }
     }
 
-    /// The Merkle digest of an AP region's data. It is kept until the next write to this node, so an
-    /// idle node does not read all its data on every pass.
+    /// Kept until the next write, so an idle node does not read all its data on every pass.
     pub(crate) async fn ap_digest(&self, region: &arcux_pd::Region) -> Result<anti_entropy::Digest, Status> {
         // Read the sequence number first: a write during the scan then makes the result look old.
         let version = (self.engine.last_seq(), region.epoch);
@@ -219,11 +199,9 @@ impl AppState {
         Ok(digest)
     }
 
-    /// Read an AP key with read-repair: take the newest version (highest HLC) among this node and
-    /// its peers, adopt it locally if a peer was ahead, and push it to peers that were behind.
-    ///
-    /// Peers are asked together. One that fails or does not answer in time is skipped.
-    /// The inner result is `None` if the key is absent or deleted.
+    /// Take the newest version among this node and its peers, adopt it locally, and push it to
+    /// peers that were behind. A peer that fails or is slow is skipped. The inner result is `None`
+    /// if the key is absent or deleted.
     pub(crate) async fn ap_read_repair(&self, region_id: u64, key: &[u8]) -> Result<Result<Option<Vec<u8>>, Error>, Status> {
         let engine = self.engine.clone();
         let k = key.to_vec();
@@ -276,7 +254,6 @@ impl AppState {
             let value = if best_del { Value::Delete } else { Value::Put(best_val.clone()) };
             self.ap_apply(key.to_vec(), value, best_ts).await?;
         }
-        // Push to every peer that was behind or did not answer, without delaying the read.
         for (mut peer, pts) in peer_states {
             if pts.is_none_or(|t| best_ts > t) {
                 let req = kv::ReplicateApRequest {

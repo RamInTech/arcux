@@ -1,5 +1,3 @@
-//! Immutable sorted-string tables: the on-disk form of a flushed memtable.
-
 pub mod block;
 pub mod filter;
 pub mod reader;

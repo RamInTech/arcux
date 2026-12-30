@@ -8,8 +8,7 @@ use crossbeam_skiplist::SkipMap;
 use crate::batch::{WriteBatch, WriteOp};
 use crate::keys::Cf;
 
-/// A stored value. `Delete` is a tombstone: it shadows older entries in lower levels, which an
-/// absent key does not.
+/// `Delete` is a tombstone: unlike an absent key, it hides older entries in lower levels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MemValue {
     Put(Vec<u8>),
@@ -20,7 +19,6 @@ const MV_PUT: u8 = 0;
 const MV_DELETE: u8 = 1;
 
 impl MemValue {
-    /// The value, or `None` for a tombstone.
     #[inline]
     pub fn into_present(self) -> Option<Vec<u8>> {
         match self {
@@ -29,7 +27,6 @@ impl MemValue {
         }
     }
 
-    /// The tagged encoding used for SSTable values.
     pub fn encode(&self) -> Vec<u8> {
         match self {
             MemValue::Put(v) => {
@@ -71,8 +68,7 @@ impl Memtable {
         &self.cfs[cf as usize]
     }
 
-    /// Apply a batch at log sequence `seq`. Readers can see it half-applied unless the caller
-    /// excludes them (the engine uses its read gate).
+    /// Readers can see the batch half-applied unless the caller excludes them.
     pub fn apply(&self, seq: u64, batch: &WriteBatch) {
         let mut added = 0usize;
         for op in &batch.ops {
@@ -92,21 +88,16 @@ impl Memtable {
         self.max_seq.fetch_max(seq, Ordering::Relaxed);
     }
 
-    /// Exact lookup. `Some(Delete)` is authoritative and shadows lower levels. `None` means this
-    /// memtable knows nothing about the key.
     pub fn get_cf(&self, cf: Cf, key: &[u8]) -> Option<MemValue> {
         self.cf(cf).get(key).map(|e| e.value().clone())
     }
 
-    /// The smallest key `>= from` in `cf`. Timestamps are encoded descending, so seeking to
-    /// `encode_data_key(user, read_ts)` finds the newest version at or before `read_ts`.
     pub fn seek_cf(&self, cf: Cf, from: &[u8]) -> Option<(Vec<u8>, MemValue)> {
         self.cf(cf)
             .lower_bound(Bound::Included(from))
             .map(|e| (e.key().clone(), e.value().clone()))
     }
 
-    /// The entries of `cf` in `[start, end)`; an empty `end` is unbounded.
     pub fn range_cf<'a>(
         &'a self,
         cf: Cf,
@@ -119,7 +110,6 @@ impl Memtable {
             .map(|e| (e.key().clone(), e.value().clone()))
     }
 
-    /// Every entry of `cf` in key order.
     pub fn iter_cf(&self, cf: Cf) -> impl Iterator<Item = (Vec<u8>, MemValue)> + '_ {
         self.cf(cf).iter().map(|e| (e.key().clone(), e.value().clone()))
     }

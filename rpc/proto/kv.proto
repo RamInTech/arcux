@@ -1,56 +1,39 @@
 syntax = "proto3";
 
-// arcux KV wire contract.
-//
-// - Field numbers are append-only: never renumber or reuse one.
-// - Removed fields move into a `reserved` range. Every message reserves 50-99 for additions.
-// - New fields must be optional or defaulted, so existing peers stay compatible.
+// arcux KV wire contract. Field numbers are append-only: never renumber or reuse one. Removed
+// fields become `reserved`, and new fields must be optional or defaulted.
 
 package kv;
 
 service KvService {
-  // Allocate a transaction start timestamp.
   rpc Begin(BeginRequest) returns (BeginResponse);
-  // Prewrite every mutation (primary first); conflicts come back as KeyErrors.
   rpc Prewrite(PrewriteRequest) returns (PrewriteResponse);
-  // Commit a prewritten transaction; the server allocates commit_ts.
   rpc Commit(CommitRequest) returns (CommitResponse);
-  // Snapshot point read (read_ts = 0 => server picks "now").
+  // read_ts = 0 => the server picks "now".
   rpc Get(GetRequest) returns (GetResponse);
-  // Autocommit single-key put.
   rpc Put(PutRequest) returns (PutResponse);
-  // Autocommit single-key delete.
   rpc Delete(DeleteRequest) returns (DeleteResponse);
-  // Snapshot range scan.
   rpc Scan(ScanRequest) returns (ScanResponse);
-  // Declare a table and start its region, with no restart. PD allocates the id. Repeating a call
-  // with the same regime succeeds; a different regime fails.
+  // Repeating a call with the same regime succeeds; a different regime fails.
   rpc CreateTable(CreateTableRequest) returns (CreateTableResponse);
-  // List every table, from this node's copy of PD's catalog.
   rpc ListTables(ListTablesRequest) returns (ListTablesResponse);
-  // Internal (PD to node): re-read the region assignment now. Only an optimization, since the
-  // heartbeat does the same later. The answer lets PD see when a quorum of a new region's voters is
-  // ready.
+  // Internal (PD to node): re-read the region assignment now.
   rpc Reconcile(ReconcileRequest) returns (ReconcileResponse);
-  // Internal (node to node): copy an AP write to a peer. The coordinator that took the write sends
-  // it to every replica; the highest HLC stamp wins.
+  // Internal (node to node): copy an AP write to a peer. The highest HLC stamp wins.
   rpc ReplicateAp(ReplicateApRequest) returns (ReplicateApResponse);
-  // Internal (node to node): AP anti-entropy. ApDigest returns a region's Merkle leaf hashes, which
-  // the caller compares with its own. ApFetch then pulls the entries of the buckets that differ.
-  // This repairs writes the best-effort replication missed.
+  // Internal (node to node): AP anti-entropy. Compare Merkle leaf hashes, then fetch the entries of
+  // the buckets that differ.
   rpc ApDigest(ApDigestRequest) returns (ApDigestResponse);
   rpc ApFetch(ApFetchRequest) returns (ApFetchResponse);
-  // Ask a transaction's primary region for its fate, so a reader that meets a secondary lock knows
-  // whether to roll it forward or back. Runs on the primary's leader. An expired primary lock is
-  // rolled back through Raft before the answer is sent.
+  // Ask a transaction's primary region for its fate. An expired primary lock is rolled back through
+  // Raft before the answer is sent.
   rpc CheckTxnStatus(CheckTxnStatusRequest) returns (CheckTxnStatusResponse);
-  // Roll keys of one region forward to commit_ts, or back if it is 0, through that region's Raft
-  // log.
+  // Roll one region's keys forward to commit_ts, or back if it is 0.
   rpc ResolveLock(ResolveLockRequest) returns (ResolveLockResponse);
 }
 
-// The region and epoch a client believes own the key(s). The server answers RegionStale if the
-// epoch is out of date or the key is out of range. region_id 0 skips the check.
+// The region and epoch a client believes own the key(s). A wrong one gets RegionStale; region_id 0
+// skips the check.
 message Context {
   uint64 region_id = 1;
   uint64 region_epoch = 2;
@@ -68,8 +51,6 @@ message Mutation {
   bytes value = 3;  // empty for DELETE
   reserved 50 to 99;
 }
-
-// --- structured per-key error model ---
 
 message Conflict {
   string detail = 1;
@@ -99,15 +80,11 @@ message KeyError {
     string retryable = 4;         // locked by an in-flight txn => back off and retry
     NotLeader not_leader = 5;     // this replica does not lead the region
     RegionStale region_stale = 6; // the route is out of date => re-resolve
-    // The write is in a leader's log but was never confirmed: the leader stepped down or the commit
-    // timed out. It may still commit or be discarded, so do not retry it as with NotLeader. Read
-    // the key back to find out.
+    // The write may still commit or be discarded, so do not retry it. Read the key back.
     string undetermined = 7;
   }
   reserved 50 to 99;
 }
-
-// --- RPC messages ---
 
 message BeginRequest {
   reserved 50 to 99;
@@ -215,8 +192,6 @@ message RegionInfo {
   reserved 50 to 99;
 }
 
-// --- tables ---
-
 enum Regime {
   CP = 0;
   AP = 1;
@@ -251,13 +226,10 @@ message ReconcileResponse {
 }
 
 message ListTablesResponse {
-  // Sorted by name. Includes the built-in `default` (id 0, always CP), which an empty table name
-  // resolves to and which cannot be declared.
+  // Sorted by name. Includes the built-in `default` (id 0, always CP).
   repeated TableInfo tables = 1;
   reserved 50 to 99;
 }
-
-// --- AP replication ---
 
 message ReplicateApRequest {
   uint64 region_id = 1;
@@ -271,9 +243,6 @@ message ReplicateApResponse {
   reserved 50 to 99;
 }
 
-// --- AP anti-entropy ---
-
-// One key's latest version on a replica.
 message ApEntry {
   bytes key = 1;
   uint64 hlc = 2;        // last-writer-wins rank
@@ -302,9 +271,6 @@ message ApFetchResponse {
   reserved 50 to 99;
 }
 
-// --- cross-region Percolator ---
-
-// A transaction's fate, as told by its primary key.
 enum TxnFate {
   COMMITTED = 0;    // at `commit_ts` => roll the key forward
   ROLLED_BACK = 1;  // never committed, or lock expired => roll the key back

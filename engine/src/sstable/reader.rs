@@ -1,6 +1,3 @@
-//! SSTable reader. The footer, index and filter are loaded at `open`. Data blocks are read on
-//! demand with `pread` and CRC-checked each time.
-
 use std::cmp::Ordering;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -89,8 +86,7 @@ impl SstReader {
         Ok(SstReader { file, index, filter, file_no })
     }
 
-    /// Whether this table can hold the key with this hash (see `filter::key_hash`). `false` is
-    /// certain.
+    /// `false` is certain.
     pub fn may_contain(&self, hash: u64) -> bool {
         self.filter.as_ref().is_none_or(|f| f.may_contain(hash))
     }
@@ -113,7 +109,6 @@ impl SstReader {
         Ok(buf)
     }
 
-    /// The last block whose first key is `<= sk`, or `None` if `sk` precedes the whole table.
     fn candidate_block(&self, sk: &[u8]) -> Option<usize> {
         let pp = self.index.partition_point(|e| e.first_key.as_slice() <= sk);
         if pp == 0 {
@@ -123,7 +118,7 @@ impl SstReader {
         }
     }
 
-    /// Exact lookup. A tombstone is an authoritative hit; `None` means absent from this table.
+    /// A tombstone is a hit; `None` means absent from this table.
     pub fn get(&self, cf: Cf, key: &[u8]) -> Result<Option<MemValue>> {
         let mut sk = Vec::with_capacity(1 + key.len());
         sk.push(cf as u8);
@@ -147,7 +142,6 @@ impl SstReader {
         Ok(None)
     }
 
-    /// The entries of `cf` in `[start, end)`; an empty `end` is unbounded.
     pub fn range(&self, cf: Cf, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, MemValue)>> {
         let mut from = vec![cf as u8];
         from.extend_from_slice(start);
@@ -170,7 +164,6 @@ impl SstReader {
         Ok(out)
     }
 
-    /// The first `(cf_key, value)` in `cf` with `cf_key >= from`, or `None` past the end of the CF.
     pub fn seek(&self, cf: Cf, from: &[u8]) -> Result<Option<(Vec<u8>, MemValue)>> {
         let cf_byte = cf as u8;
         let mut sk = Vec::with_capacity(1 + from.len());

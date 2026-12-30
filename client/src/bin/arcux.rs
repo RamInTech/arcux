@@ -1,11 +1,8 @@
 //! `arcux`: an interactive shell for a running `arcux-server`.
 //!
-//!   cargo run -p arcux-client --bin arcux
-//!   cargo install --path client && arcux     # or install it
-//!
 //! Connects to `$ARCUX_ADDR` (default `http://127.0.0.1:50051`). `$ARCUX_PD` routes each key
 //! through PD. `$ARCUX_CLUSTER`, or a comma-separated `$ARCUX_ADDR`, follows the leader across
-//! nodes and takes precedence over PD.
+//! nodes.
 
 use std::io::{self, Write};
 use std::time::Duration;
@@ -41,14 +38,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     print_banner(&endpoints, &mode);
 
-    // Remember the current node so a switch can be announced. Don't call it a "leader": for an AP
-    // key it is just a coordinator, and the client can't tell which kind a key is.
+    // Not called a "leader": for an AP key it is just a coordinator.
     let mut last_node = client.current_endpoint();
     if let Some(l) = &last_node {
         println!("  {DIM}routing via {l}{RESET}\n");
     }
 
-    // The table chosen with `use`, for commands that omit `<table>`.
     let mut current_table: Option<String> = None;
 
     let stdin = io::stdin();
@@ -58,7 +53,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         io::stdout().flush().ok();
 
         line.clear();
-        // 0 bytes read is EOF (Ctrl-D).
         if stdin.read_line(&mut line)? == 0 {
             println!();
             break;
@@ -104,8 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             },
             _ => {
-                // Announce a switch only on success. A failed command may just have cycled through
-                // unreachable nodes.
+                // Only on success: a failed command may just have cycled through unreachable nodes.
                 if run_command(&mut client, &args, &current_table).await {
                     announce_node_change(&client, &mut last_node);
                 } else {
@@ -119,8 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Run one command and print any error. `NoLeader` usually means an election is in progress, so it
-/// is retried for about 10s. Returns whether the command succeeded.
+/// `NoLeader` usually means an election is in progress, so it is retried for about 10s.
 async fn run_command(client: &mut Client, args: &[String], table: &Option<String>) -> bool {
     let mut announced = false;
     for _ in 0..40 {
@@ -133,7 +125,6 @@ async fn run_command(client: &mut Client, args: &[String], table: &Option<String
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            // No node answered, so there is no election to wait for.
             Err(e) if is_unreachable(e.as_ref()) => {
                 eprintln!("{DIM}error:{RESET} can't reach any arcux server — is the cluster running?");
                 return false;
@@ -156,7 +147,6 @@ fn is_unreachable(e: &(dyn std::error::Error + 'static)) -> bool {
     matches!(e.downcast_ref::<ClientError>(), Some(ClientError::Unreachable))
 }
 
-/// Say so if the client now routes to a different node.
 fn announce_node_change(client: &Client, last: &mut Option<String>) {
     let now = client.current_endpoint();
     if now.is_some() && now != *last {
@@ -167,10 +157,8 @@ fn announce_node_change(client: &Client, last: &mut Option<String>) {
     }
 }
 
-/// The node endpoints, from the first of these that is set:
-/// - `ARCUX_CLUSTER=N`: localhost nodes `1..=N` on port `ARCUX_BASE_PORT + i` (base default 50060);
-/// - `ARCUX_ADDR`, split on commas;
-/// - `http://127.0.0.1:50051`.
+/// From the first of these that is set: `ARCUX_CLUSTER=N` (localhost nodes on port `ARCUX_BASE_PORT
+/// + i`, base default 50060), `ARCUX_ADDR`, or `http://127.0.0.1:50051`.
 fn resolve_endpoints() -> Vec<String> {
     if let Ok(n) = std::env::var("ARCUX_CLUSTER") {
         if let Ok(n) = n.parse::<u64>() {
@@ -185,9 +173,8 @@ fn resolve_endpoints() -> Vec<String> {
     addr.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
-/// Run one command. `table` is the `use` selection, for commands that omit `<table>`. Forms are
-/// told apart by argument count, so `get` with a `read_ts` needs an explicit table, and a bounded
-/// `scan` always uses the selected one.
+/// Forms are told apart by argument count, so `get` with a `read_ts` needs an explicit table, and a
+/// bounded `scan` always uses the one chosen with `use`.
 async fn dispatch(
     client: &mut Client,
     args: &[String],
@@ -249,7 +236,6 @@ fn parse_regime(s: &str) -> Result<Regime, String> {
     }
 }
 
-/// The `use` selection, or the built-in `default` table.
 fn default_table(table: &Option<String>) -> String {
     table.clone().unwrap_or_else(|| "default".to_string())
 }
@@ -327,7 +313,6 @@ fn print_tables(tables: Vec<(u32, String, Regime)>) {
     );
 }
 
-/// UTF-8 if valid, else a byte-array debug string.
 fn render(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(s) => s.to_string(),
@@ -335,7 +320,7 @@ fn render(bytes: &[u8]) -> String {
     }
 }
 
-/// Split on whitespace. Double quotes group a value with spaces: `put k "a b c"`.
+/// Double quotes group a value with spaces: `put k "a b c"`.
 fn tokenize(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();

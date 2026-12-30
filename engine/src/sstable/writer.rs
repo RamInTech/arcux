@@ -4,16 +4,13 @@
 //! [data block 0] ... [data block N][index block][filter block][footer]
 //! ```
 //!
-//! * data block: `entries ‖ crc32c(entries)`.
-//! * index block: `[first_key (len-prefixed)][offset:u64][len:u32]` per data block, then a `crc32c`
-//!   of it all. `len` includes the data block's CRC trailer.
-//! * filter block: the [`Filter`] bits, then their `crc32c`. It fills the space up to the footer.
-//! * footer (20 bytes): `[index_offset:u64][index_len:u32][magic:u64]`.
+//! * data block: `entries ‖ crc32c`.
+//! * index block: `[first_key (len-prefixed)][offset:u64][len:u32]` per data block, then a
+//!   `crc32c`.
+//! * filter block: the [`Filter`] bits, then their `crc32c`.
+//! * footer: `[index_offset:u64][index_len:u32][magic:u64]`.
 //!
-//! A file with the older magic, [`FOOTER_MAGIC_V1`], is the same but has no filter block.
-//!
-//! Keys must be added in ascending order. The engine writes CFs in id order, and the 1-byte CF
-//! prefix on each key makes the whole file sorted.
+//! A file with [`FOOTER_MAGIC_V1`] has no filter block.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -36,7 +33,6 @@ pub struct SstWriter {
     block: Vec<u8>,
     cur_first_key: Option<Vec<u8>>,
     index: Vec<(Vec<u8>, u64, u32)>, // (first_key, offset, on-disk len)
-    /// One per distinct filter key.
     hashes: Vec<u64>,
     target_block_size: usize,
 }
@@ -55,13 +51,12 @@ impl SstWriter {
         })
     }
 
-    /// Append an entry. Entries must ascend by CF and then key; this is not checked.
+    /// Entries must ascend by CF and then key; this is not checked.
     pub fn add(&mut self, cf: Cf, cf_key: &[u8], value: &[u8]) -> Result<()> {
         let mut key = Vec::with_capacity(1 + cf_key.len());
         key.push(cf as u8);
         key.extend_from_slice(cf_key);
 
-        // Versions of one Write key are adjacent and share a hash.
         let hash = key_hash(cf, cf_key);
         if self.hashes.last() != Some(&hash) {
             self.hashes.push(hash);
@@ -91,7 +86,6 @@ impl SstWriter {
         Ok(())
     }
 
-    /// Write the last block, the index, the filter and the footer, then fsync the file.
     pub fn finish(mut self) -> Result<()> {
         self.flush_block()?;
 

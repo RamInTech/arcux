@@ -1,12 +1,4 @@
-//! Cluster membership and region placement: which data nodes are alive and which regions each owns.
-//!
-//! State is kept per node (`node_id -> {address, last_seen, health, regions}`). The routing view is
-//! the union over live nodes.
-//!
-//! A data node is the authority on the regions it holds, so its report is taken as is.
-//!
-//! PD's leader times each node's silence with a [`SilenceWatch`], and records its verdict on every
-//! replica with [`mark`](Membership::mark).
+//! Which data nodes are alive and which regions each one hosts.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -16,15 +8,11 @@ use crate::persist::{get_bytes, get_u32, get_u64, put_bytes};
 use crate::region::TableId;
 use crate::Region;
 
-/// Wall-clock milliseconds since the Unix epoch, used to stamp heartbeats.
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// How a range is served: `Cp` through a Raft group, `Ap` as a leaderless replica set.
-///
-/// The wire enum (`pd.Regime`) and the data node's `multiraft::Regime` convert at their boundaries,
-/// which keeps this module free of proto types.
+/// `Cp` through a Raft group, `Ap` as a leaderless replica set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Regime {
     #[default]
@@ -32,10 +20,7 @@ pub enum Regime {
     Ap,
 }
 
-/// One table in PD's catalog.
-///
-/// The id is the table's identity: it prefixes every key and fixes the table's range as
-/// `[be32(id), be32(id + 1))`. The name is only a label PD resolves for clients.
+/// The id prefixes every key of the table and fixes its range. The name is only a label.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Table {
     pub id: TableId,
@@ -43,22 +28,19 @@ pub struct Table {
     pub regime: Regime,
 }
 
-/// A region with its regime and the full replica set holding it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplicaSet {
     pub region: Region,
     pub regime: Regime,
     /// The region's actual Raft voters. Empty if the reporter did not say.
     pub voters: Vec<u64>,
-    /// The voters PD wants: `voters`, with lost nodes replaced and live nodes added up to the
-    /// replication target. Set only on PD's assignment; empty on a node's own report.
+    /// The voters PD wants. Set only on PD's assignment, not in a node's own report.
     pub desired: Vec<u64>,
-    /// The Raft log index `voters` is committed as of; 0 if it is not known to be committed.
+    /// The Raft log index `voters` is committed as of; 0 if not known to be committed.
     pub voters_index: u64,
 }
 
 impl ReplicaSet {
-    /// A region with no replica-set information, as an unreplicated node reports it.
     pub fn bare(region: Region) -> ReplicaSet {
         ReplicaSet {
             region,
@@ -70,34 +52,30 @@ impl ReplicaSet {
     }
 }
 
-/// A region tagged with the node that owns it, as returned to a routing client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlacedRegion {
     pub region: Region,
     pub node_id: u64,
     pub address: String,
     pub regime: Regime,
-    /// The region's replica set; empty if the reporting node did not say.
     pub voters: Vec<u64>,
 }
 
-/// What PD believes about a node, from how long it has been silent. Any heartbeat makes it `Live`.
+/// What PD believes about a node, from how long it has been silent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Health {
     Live,
-    /// Silent for a few seconds, perhaps restarting. It is not routed to and founds no region.
+    /// Not routed to, and founds no region.
     Down,
-    /// Silent so long that its replicas are rebuilt on other nodes.
+    /// Its replicas are rebuilt on other nodes.
     Lost,
 }
 
-/// One node's latest heartbeat: `(node id, last_seen, health)`.
+/// `(node id, last_seen, health)`.
 pub type Heard = (u64, u64, Health);
 
-/// Times each node's silence on PD's leader, by its own steady clock.
-///
-/// The wall-clock `last_seen` cannot be used: after PD itself was down, or its clock jumped, every
-/// node would look long gone. A new leader therefore starts counting from zero.
+/// Times each node's silence on PD's leader, by its own steady clock. The wall-clock `last_seen`
+/// cannot be used: after a PD outage every node would look long gone.
 #[derive(Default)]
 pub struct SilenceWatch {
     /// Each node's `last_seen`, and when this leader first saw that value.
@@ -105,7 +83,6 @@ pub struct SilenceWatch {
 }
 
 impl SilenceWatch {
-    /// The nodes to [`mark`](Membership::mark) as of `now`, with the health each one drops to.
     pub fn overdue(
         &mut self,
         nodes: &[Heard],
@@ -142,16 +119,13 @@ struct NodeState {
     regions: Vec<ReplicaSet>,
 }
 
-/// A decoded per-node view, ready to [`install`](Membership::install).
 pub(crate) struct NodeView(BTreeMap<u64, NodeState>);
 
-/// PD's registry of nodes and the regions placed on them.
 pub struct Membership {
     nodes: Mutex<BTreeMap<u64, NodeState>>,
 }
 
 impl Membership {
-    /// Serialize the per-node view into `out`, for PD's Raft snapshot.
     pub(crate) fn encode_into(&self, out: &mut Vec<u8>) {
         let nodes = self.nodes.lock().expect("membership poisoned");
         out.extend_from_slice(&(nodes.len() as u32).to_be_bytes());
@@ -167,8 +141,7 @@ impl Membership {
         }
     }
 
-    /// Parse a per-node view written by [`encode_into`](Self::encode_into), without adopting it.
-    /// Returns it with the number of bytes consumed. `None` on a malformed image.
+    /// Parse a per-node view without adopting it. Also returns the number of bytes consumed.
     pub(crate) fn decode(bytes: &[u8]) -> Option<(NodeView, usize)> {
         let mut pos = 0usize;
         let mut nodes = BTreeMap::new();
@@ -187,7 +160,6 @@ impl Membership {
         Some((NodeView(nodes), pos))
     }
 
-    /// Replace the per-node view with a decoded one.
     pub(crate) fn install(&self, view: NodeView) {
         *self.nodes.lock().expect("membership poisoned") = view.0;
     }
@@ -196,8 +168,7 @@ impl Membership {
         Membership { nodes: Mutex::new(BTreeMap::new()) }
     }
 
-    /// Record a heartbeat from `node_id` at time `now` (ms). An empty report keeps the regions
-    /// already on record: the node may have just restarted.
+    /// An empty report keeps the regions already on record: the node may have just restarted.
     pub fn heartbeat(&self, node_id: u64, address: String, reported: Vec<ReplicaSet>, now: u64) {
         let mut nodes = self.nodes.lock().expect("membership poisoned");
         let previous = nodes.remove(&node_id).map(|n| n.regions).unwrap_or_default();
@@ -205,7 +176,6 @@ impl Membership {
         nodes.insert(node_id, NodeState { address, last_seen: now, health: Health::Live, regions });
     }
 
-    /// Forget the regions of `node_id` that `keep` refuses.
     pub(crate) fn retain_regions(&self, node_id: u64, keep: impl Fn(&Region) -> bool) {
         let mut nodes = self.nodes.lock().expect("membership poisoned");
         if let Some(n) = nodes.get_mut(&node_id) {
@@ -213,33 +183,28 @@ impl Membership {
         }
     }
 
-    /// Whether `node_id` last reported hosting region `region_id`.
     pub(crate) fn hosts(&self, node_id: u64, region_id: u64) -> bool {
         let nodes = self.nodes.lock().expect("membership poisoned");
         nodes.get(&node_id).is_some_and(|n| n.regions.iter().any(|rs| rs.region.id == region_id))
     }
 
-    /// Every known node and its address, in node-id order. Sent with an assignment so a node can
-    /// reach voters it was not told about at startup.
     pub fn node_addrs(&self) -> Vec<(u64, String)> {
         let nodes = self.nodes.lock().expect("membership poisoned");
         nodes.iter().map(|(id, n)| (*id, n.address.clone())).collect()
     }
 
-    /// Every node's latest heartbeat, in id order.
     pub fn heard(&self) -> Vec<Heard> {
         let nodes = self.nodes.lock().expect("membership poisoned");
         nodes.iter().map(|(id, n)| (*id, n.last_seen, n.health)).collect()
     }
 
-    /// The nodes in state `health`, in id order. Only `Live` ones may vote on a new region.
     pub fn nodes_in(&self, health: Health) -> Vec<u64> {
         let nodes = self.nodes.lock().expect("membership poisoned");
         nodes.iter().filter(|(_, n)| n.health == health).map(|(id, _)| *id).collect()
     }
 
-    /// Lower a node's health, unless it has sent a heartbeat since `last_seen`. Returns whether
-    /// anything changed.
+    /// Lower a node's health, unless it has sent a heartbeat since. Returns whether anything
+    /// changed.
     pub fn mark(&self, (node_id, last_seen, health): Heard) -> bool {
         let mut nodes = self.nodes.lock().expect("membership poisoned");
         match nodes.get_mut(&node_id) {
@@ -251,8 +216,7 @@ impl Membership {
         }
     }
 
-    /// The region covering `key` and the live node to send its requests to. That is the region's
-    /// leader if known: only a leader reports voters.
+    /// The region covering `key` and the live node to ask, preferring the region's leader.
     pub fn route(&self, key: &[u8]) -> Option<PlacedRegion> {
         let mut holders = self.list();
         holders.retain(|p| p.region.contains(key));
@@ -260,7 +224,6 @@ impl Membership {
         (!holders.is_empty()).then(|| holders.swap_remove(leader))
     }
 
-    /// Every region placed on a live node, sorted by start key.
     pub fn list(&self) -> Vec<PlacedRegion> {
         let nodes = self.nodes.lock().expect("membership poisoned");
         let mut out: Vec<PlacedRegion> = Vec::new();
@@ -284,8 +247,7 @@ impl Default for Membership {
     }
 }
 
-/// Encoding tag for a regime. Explicit rather than `as u8`, so reordering the enum cannot change
-/// the stored format.
+/// Explicit rather than `as u8`, so reordering the enum cannot change the stored format.
 pub(crate) fn regime_tag(regime: Regime) -> u8 {
     match regime {
         Regime::Cp => 0,
@@ -318,7 +280,6 @@ pub(crate) fn health_of(tag: u8) -> Option<Health> {
     }
 }
 
-/// Encode a reported region: `region.rs`'s on-disk layout, then regime, voters and their index.
 /// `desired` is left out, because PD computes it.
 pub(crate) fn put_replica_set(out: &mut Vec<u8>, rs: &ReplicaSet) {
     out.extend_from_slice(&rs.region.id.to_be_bytes());
@@ -360,7 +321,6 @@ mod tests {
         Region { id, start: start.to_vec(), end: end.to_vec(), epoch }
     }
 
-    /// Heartbeat with bare regions (no voters).
     fn hb(m: &Membership, id: u64, addr: &str, regions: Vec<Region>, now: u64) {
         m.heartbeat(id, addr.into(), regions.into_iter().map(ReplicaSet::bare).collect(), now)
     }
@@ -401,7 +361,6 @@ mod tests {
         hb(&m, 2, "http://b", vec![], 100);
         assert_eq!(m.nodes_in(Health::Live), vec![1, 2]);
 
-        // Node 2 stops heartbeating, so it must not be given new regions to vote on.
         assert!(m.mark((2, 100, Health::Down)));
         assert_eq!(m.nodes_in(Health::Live), vec![1]);
     }
@@ -409,7 +368,6 @@ mod tests {
     #[test]
     fn encode_decode_round_trips_every_node_field() {
         let a = Membership::new();
-        // Node 1 carries a regime and a replica set, which PD's log compaction must not lose.
         a.heartbeat(
             1,
             "http://n1".into(),
@@ -476,7 +434,6 @@ mod tests {
             let overdue = watch.overdue(&m.heard(), start + Duration::from_secs(after), down, lost);
             overdue.into_iter().filter(|o| m.mark(*o)).map(|(_, _, health)| health).collect::<Vec<_>>()
         };
-        // The stamp is hours old, as after a PD outage. Only silence this leader saw counts.
         hb(&m, 1, "http://a", vec![region(1, b"", b"", 1)], 1);
         assert!(look(0).is_empty());
         assert!(look(6).is_empty());
@@ -491,7 +448,6 @@ mod tests {
         assert_eq!(look(309), [Health::Down]);
     }
 
-    /// A heartbeat can commit between the leader's verdict and its entry in the log.
     #[test]
     fn a_node_heard_from_since_the_verdict_is_not_marked() {
         let m = Membership::new();

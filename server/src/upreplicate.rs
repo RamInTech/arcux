@@ -1,34 +1,13 @@
-//! Keeping a region's Raft group at the voter set PD wants.
+//! Moves a region's Raft group to the voter set PD wants, one change at a time: `AddLearner`, then
+//! `AddNode` once it has caught up, then `RemoveNode` for a lost voter.
 //!
-//! A region starts with the nodes registered when it was created, which may be just one. As nodes
-//! register, PD adds them to the region's `desired` set. When a voter is lost, PD puts a spare node
-//! in its place there. The leader follows, one change at a time:
-//!
-//! ```text
-//!   joining node                 region leader
-//!   ────────────                 ─────────────
-//!   hosts a blank replica   →    AddLearner(n)   (no quorum weight: writes keep flowing)
-//!   catches up (append /         wait until peer_caught_up(n)
-//!     snapshot)             →    AddNode(n)      (promote: n is already warm)
-//!                                RemoveNode(d)   (only now: the lost voter n replaces)
-//! ```
-//!
-//! Learner first, because a cold voter grows the quorum and stalls writes until it catches up.
-//! Removal last, so the group never has fewer live copies than before.
-//!
-//! [`next_step`] works from the group's current membership, so an interrupted sequence just
-//! resumes.
+//! Learner first, because a cold voter grows the quorum and stalls writes. Removal last, so the
+//! group never has fewer live copies than before. An interrupted sequence just resumes.
 
 use arcux_raft::ConfChange;
 
-/// The next membership change that moves `voters` toward `desired`. `None` if there is nothing to
-/// do, or a learner is still catching up.
-///
-/// Plans one change at a time, lowest node id first, because Raft refuses a second change while one
-/// is uncommitted.
-///
-/// A voter is removed only if the leader does not hear from it either. PD may have lost touch with a
-/// node that still replicates.
+/// The next change that moves `voters` toward `desired`, if any. A voter is removed only if the
+/// leader does not hear from it either: PD may have lost touch with a node that still replicates.
 pub fn next_step(
     voters: &[u64],
     learners: &[u64],
@@ -56,14 +35,10 @@ pub fn next_step(
     }
 }
 
-/// A log note for a region with fewer voters than PD wants, or `None` if it has enough.
+/// A log note for a region with fewer voters than PD wants.
 ///
-/// The first node of a fresh cluster founds regions alone and elects itself. That is a valid 1-of-1
-/// majority, but it holds the only copy of every write, so the log should say so.
-///
-/// `target` is PD's `--replicas`. It is needed because on a fresh cluster `desired` lists only this
-/// node. 0 means PD did not say, and then only `desired` counts. A target below the current voter
-/// count is not under-replication.
+/// The first node of a fresh cluster holds the only copy of every write, so the log should say so.
+/// Then `desired` lists only this node, so PD's `target` is needed; 0 means PD did not say.
 pub fn under_replicated_note(voters: &[u64], desired: &[u64], target: usize) -> Option<String> {
     let want = target.max(desired.len());
     if voters.len() >= want {
@@ -87,7 +62,6 @@ pub fn under_replicated_note(voters: &[u64], desired: &[u64], target: usize) -> 
 mod tests {
     use super::*;
 
-    /// PD lists only this node as desired, so just the target shows the region should have three.
     #[test]
     fn founding_alone_on_a_fresh_cluster_counts_against_the_target() {
         let note = under_replicated_note(&[1], &[1], 3).expect("under-replicated");
@@ -109,13 +83,10 @@ mod tests {
     #[test]
     fn a_full_region_says_nothing() {
         assert_eq!(under_replicated_note(&[1, 2, 3], &[1, 2, 3], 3), None);
-        // `--replicas 1`: one voter is what was asked for.
         assert_eq!(under_replicated_note(&[1], &[1], 1), None);
-        // A target lowered below the current voter count.
         assert_eq!(under_replicated_note(&[1, 2, 3], &[1, 2, 3], 2), None);
     }
 
-    /// Without a target from PD, `desired` is the only evidence.
     #[test]
     fn no_target_falls_back_to_the_desired_set() {
         assert_eq!(under_replicated_note(&[1], &[1], 0), None, "no evidence of a bigger cluster");
@@ -123,7 +94,6 @@ mod tests {
         assert_eq!(note, "1 of 2 voters — no redundancy yet; waiting for node 2 to register");
     }
 
-    /// `next_step` when no voter is silent.
     fn step(voters: &[u64], learners: &[u64], desired: &[u64], caught_up: bool) -> Option<ConfChange> {
         next_step(voters, learners, desired, |_| caught_up, |_| false)
     }

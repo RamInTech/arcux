@@ -1,5 +1,5 @@
-//! What a CP region's Raft group does to the engine: apply log entries, and capture or restore a
-//! snapshot.
+//! What a CP region's Raft group does to the engine: apply entries, and capture or restore
+//! snapshots.
 
 use std::sync::Arc;
 
@@ -13,16 +13,15 @@ use crate::raft_cmd::Command;
 use crate::raft_group::{ApplyFn, RestoreFn, SnapshotFn};
 use crate::request_log::{log_committed_write, logs_requests};
 
-/// Build the function that applies committed log entries to the engine. It must be deterministic:
-/// every replica applies the same entries to the same state. A Percolator conflict is an `Err`,
-/// returned to the proposer. An empty entry is a new leader's no-op.
+/// Must be deterministic: every replica applies the same entries to the same state. An empty entry
+/// is a new leader's no-op.
 pub(crate) fn make_apply(
     engine: Arc<Engine>,
     tables: Arc<catalog::Catalog>,
     node_id: u64,
     region_id: u64,
 ) -> ApplyFn {
-    // The entry is already durable in the Raft log, and is applied again after a restart.
+    // The Raft log already holds the entry, and replays it after a restart.
     let engine = Engine::without_sync(&engine);
     Arc::new(move |data: &[u8]| -> Result<(), Error> {
         if data.is_empty() {
@@ -62,11 +61,8 @@ pub(crate) fn make_apply(
     })
 }
 
-/// Prewrite one region's part of a transaction. Each lock records the global `primary`, which may
-/// be in another region; [`Transaction::prewrite`] would wrongly use `mutations[0]`.
-///
-/// On a conflict it rolls back the locks taken here and returns the error. The coordinator rolls
-/// back the other regions.
+/// `primary` may be in another region; [`Transaction::prewrite`] would wrongly use `mutations[0]`.
+/// A conflict rolls back the locks taken here; the coordinator handles the other regions.
 pub(crate) fn prewrite_region(
     engine: &Engine,
     mutations: &[Mutation],
@@ -93,7 +89,8 @@ pub(crate) fn prewrite_region(
     result
 }
 
-/// Roll `keys` forward to `commit_ts`, or back if it is 0. Only touches locks `start_ts` still holds.
+/// Roll `keys` forward to `commit_ts`, or back if it is 0. Only touches locks `start_ts` still
+/// holds.
 pub(crate) fn resolve_keys(engine: &Engine, keys: &[Vec<u8>], start_ts: u64, commit_ts: u64) -> Result<(), Error> {
     for k in keys {
         if commit_ts == 0 {
@@ -105,9 +102,7 @@ pub(crate) fn resolve_keys(engine: &Engine, keys: &[Vec<u8>], start_ts: u64, com
     Ok(())
 }
 
-/// A finished single-key write: the value in the Default CF at `start_ts`, and the commit record in
-/// the Write CF at `commit_ts`. It has no lock. Applying it twice is harmless, because the keys
-/// include the timestamps.
+/// A finished single-key write with no lock. Applying it twice is harmless.
 pub(crate) fn committed_batch(key: &[u8], value: &Value, start_ts: u64, commit_ts: u64) -> WriteBatch {
     let mut b = WriteBatch::new();
     b.put(Cf::Default, encode_data_key(key, start_ts), value.encode());
@@ -115,8 +110,8 @@ pub(crate) fn committed_batch(key: &[u8], value: &Value, start_ts: u64, commit_t
     b
 }
 
-/// Leads every snapshot payload. Bump it when the layout changes, so a node running another build
-/// refuses the snapshot instead of misreading it.
+/// Bump this when the layout changes, so another build refuses the snapshot instead of misreading
+/// it.
 const SNAPSHOT_VERSION: u8 = 1;
 
 /// `[version:u8][start][end][batch]`, with `start` and `end` length-prefixed.
@@ -128,7 +123,6 @@ fn encode_snapshot(start: &[u8], end: &[u8], dump: &WriteBatch) -> Vec<u8> {
     b
 }
 
-/// Inverse of [`encode_snapshot`]. `None` if malformed or of another version.
 fn decode_snapshot(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>, WriteBatch)> {
     let rest = bytes.strip_prefix(&[SNAPSHOT_VERSION])?;
     let mut pos = 0;
@@ -137,18 +131,14 @@ fn decode_snapshot(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>, WriteBatch)> {
     Some((start, end, WriteBatch::decode(&rest[pos..])?))
 }
 
-/// The region's `[start, end)` now, or the fallback if it is not in the routing table. Splits narrow
-/// a region while its group runs, so its founding range may include keys other regions now own.
+/// Splits narrow a region while its group runs, so its founding range may include keys other
+/// regions now own.
 fn current_range(regions: &RegionRegistry, id: u64, fallback: &(Vec<u8>, Vec<u8>)) -> (Vec<u8>, Vec<u8>) {
     regions.by_id(id).map(|r| (r.start, r.end)).unwrap_or_else(|| fallback.clone())
 }
 
-/// Build the function that captures a region for a Raft snapshot: everything stored in its current
-/// range, as it is stored. Later log entries and reads depend on more than the latest values: the
-/// conflict check needs real commit timestamps, a pending commit needs its lock and staged value,
-/// and lock resolution and older snapshots need the version history.
-///
-/// `founding_range` is used only if the region is no longer in the routing table.
+/// Captures everything stored in the region, not just the latest values: conflict checks need real
+/// commit timestamps, and pending commits need their locks and staged values.
 pub(crate) fn make_snapshot(
     engine: Arc<Engine>,
     regions: Arc<RegionRegistry>,
@@ -164,12 +154,11 @@ pub(crate) fn make_snapshot(
     })
 }
 
-/// Build the function that makes a region's stored state equal to a [`make_snapshot`] payload. It
-/// is atomic and can be repeated. It touches only keys that both the snapshot and this node's copy
-/// of the region cover, because the other keys belong to other regions.
+/// Makes a region's stored state equal to a [`make_snapshot`] payload. Touches only keys that both
+/// the snapshot and this node's copy of the region cover, because the others belong to other
+/// regions.
 ///
-/// Panics on failure: the Raft log already counts the snapshot as applied, so continuing would
-/// serve wrong data.
+/// Panics on failure: the Raft log already counts the snapshot as applied.
 pub(crate) fn make_restore(
     engine: Arc<Engine>,
     regions: Arc<RegionRegistry>,
@@ -206,7 +195,6 @@ mod tests {
     fn a_snapshot_covers_the_regions_current_range_not_its_founding_one() {
         let dir = tempfile::tempdir().expect("tempdir");
         let engine = Arc::new(Engine::open(Options::new(dir.path().join("engine"))).expect("engine"));
-        // One region over the whole keyspace.
         let regions = Arc::new(RegionRegistry::open(dir.path().join("regions")).expect("regions"));
         let region_id = regions.list()[0].id;
 
@@ -218,7 +206,6 @@ mod tests {
         let versions = || decode_snapshot(&snapshot().unwrap()).unwrap().2.ops;
         assert_eq!(versions().iter().filter(|op| op.cf() == Cf::Write).count(), 2, "before the carve");
 
-        // Carve table 1 off the tail: the region now ends at `be32(1)`.
         regions.split(&catalog::table_range(1).0).expect("split");
 
         let keys: Vec<Vec<u8>> = versions()
@@ -233,7 +220,7 @@ mod tests {
         );
     }
 
-    /// One node's engine and routing table: region 1 is table 0, region 2 is table 1.
+    /// Region 1 is table 0, region 2 is table 1.
     struct Replica {
         _dir: tempfile::TempDir,
         engine: Arc<Engine>,
@@ -288,8 +275,7 @@ mod tests {
         }
     }
 
-    /// A leader, and a follower that fell behind and then installed the leader's snapshot. A put at
-    /// `start_ts` commits at `start_ts + 1`.
+    /// The follower fell behind and then installed the leader's snapshot.
     fn leader_and_restored_follower() -> (Replica, Replica) {
         let (leader, follower) = (Replica::new(), Replica::new());
         for r in [&leader, &follower] {
@@ -297,14 +283,11 @@ mod tests {
             r.put(0, b"deleted", b"old", 3);
             r.put(0, b"locked", b"old", 5);
         }
-        // Another region's data, which differs so that a leak shows.
         leader.put(1, b"other", b"leader", 1);
         follower.put(1, b"other", b"follower", 1);
-        // Left on the follower by an earlier life of the replica.
         follower.put(0, b"stray", b"stray", 7);
         follower.prewrite(b"stray lock", Value::Put(b"stray".to_vec()), 7).expect("prewrite");
 
-        // What the follower missed.
         leader.put(0, b"updated", b"mid", 11);
         leader.put(0, b"updated", b"new", 13);
         leader.prewrite(b"deleted", Value::Delete, 15).expect("prewrite");
@@ -354,7 +337,6 @@ mod tests {
             r.commit(b"locked", 17);
             assert_eq!(r.get(b"locked", 100).unwrap(), Some(b"staged".to_vec()));
 
-            // The commit record that says 11 committed is no longer the newest.
             let fate = r.engine.check_txn_status_peek(&catalog::table_key(0, b"updated"), 11).unwrap();
             assert_eq!(fate, TxnStatus::Committed(12));
         }
@@ -369,14 +351,12 @@ mod tests {
         let (_leader, follower) = leader_and_restored_follower();
         assert_eq!(read(&follower), Some(b"follower".to_vec()));
 
-        // A leader that has not seen the split sends table 1's keys too.
         let behind = Replica::new();
         behind.regions.replace(vec![unsplit.clone()]);
         behind.put(1, b"other", b"leader", 1);
         follower.restore(&behind.snapshot());
         assert_eq!(read(&follower), Some(b"follower".to_vec()));
 
-        // A follower that has not seen it keeps the keys the snapshot does not cover.
         follower.regions.replace(vec![unsplit.clone()]);
         follower.restore(&Replica::new().snapshot());
         assert_eq!(read(&follower), Some(b"follower".to_vec()));

@@ -1,16 +1,8 @@
-//! Write-ahead log: record format and replay. The group-commit committer is in [`crate::db`].
+//! Write-ahead log records: `[len:u32][crc32c:u32][seq:u64][payload]`. The CRC covers seq and
+//! payload.
 //!
-//! ```text
-//! [len:u32][crc32c:u32][seq:u64][payload...]
-//!  \_______________/    \__________________/
-//!     header (8B)         body (len bytes), covered by the crc
-//! ```
-//!
-//! The payload is opaque here; the engine stores a [`crate::batch::WriteBatch::encode`] body.
-//!
-//! Replay stops at the first record that is incomplete or fails its CRC: the torn tail. A write is
-//! acknowledged only after its group's fsync, so a torn tail holds only unacknowledged writes and
-//! is safe to discard.
+//! Replay stops at the first incomplete or damaged record. A write is acked only after its fsync,
+//! so that torn tail holds only unacknowledged writes.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -19,9 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 use crate::options::FsyncMode;
 
-/// `len(4) + crc(4)`.
 const HEADER_LEN: usize = 8;
-/// `seq(8)`.
 const SEQ_LEN: usize = 8;
 
 pub struct WalWriter {
@@ -31,8 +21,7 @@ pub struct WalWriter {
 }
 
 impl WalWriter {
-    /// Create a segment at `path`, truncating any existing file. The caller must fsync the directory,
-    /// or a power failure could lose the file along with its fsynced records.
+    /// The caller must fsync the directory, or a power failure could lose the file.
     pub fn create(path: impl Into<PathBuf>) -> Result<WalWriter> {
         let path = path.into();
         let file = OpenOptions::new()
@@ -43,8 +32,7 @@ impl WalWriter {
         Ok(WalWriter { file, path, written: 0 })
     }
 
-    /// Open a segment for append, creating it if absent. The caller must first truncate any torn
-    /// tail, or replay will never reach the new records. Used to reopen a Raft log.
+    /// The caller must first truncate any torn tail, or replay will never reach the new records.
     pub fn open_append(path: impl Into<PathBuf>) -> Result<WalWriter> {
         let path = path.into();
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
@@ -68,7 +56,6 @@ impl WalWriter {
         Ok(())
     }
 
-    /// The durability point: acknowledge a write only after this returns `Ok`.
     pub fn sync(&self, mode: FsyncMode) -> Result<()> {
         match mode {
             FsyncMode::None => Ok(()),
@@ -77,7 +64,6 @@ impl WalWriter {
         }
     }
 
-    /// Segment size in bytes.
     pub fn size(&self) -> usize {
         self.written
     }
@@ -87,7 +73,6 @@ impl WalWriter {
     }
 }
 
-/// Reads a segment's intact records and stops at the torn tail.
 pub struct WalReader {
     data: Vec<u8>,
     pos: usize,
@@ -99,13 +84,11 @@ impl WalReader {
         Ok(WalReader { data, pos: 0 })
     }
 
-    /// Offset just past the last intact record read. Once `next_record` returns `None`, this is the
-    /// length to truncate the segment to.
+    /// The length to truncate the segment to, once `next_record` returns `None`.
     pub fn valid_len(&self) -> usize {
         self.pos
     }
 
-    /// The next `(seq, payload)`, or `None` at a clean end or a torn tail.
     pub fn next_record(&mut self) -> Option<(u64, Vec<u8>)> {
         let buf = &self.data;
         let start = self.pos;

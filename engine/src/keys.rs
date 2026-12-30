@@ -1,4 +1,4 @@
-//! Column families and the MVCC key/value codecs (Percolator layout).
+//! Column families and their key/value codecs (Percolator layout).
 //!
 //! | CF      | key                                    | value                   |
 //! |---------|----------------------------------------|-------------------------|
@@ -6,12 +6,8 @@
 //! | Write   | `esc(user_key) ‖ encode_ts(commit_ts)` | `start_ts` (u64 BE)     |
 //! | Lock    | `user_key`                             | [`Lock`]                |
 //!
-//! Timestamps are encoded descending, so newer versions sort first (see [`crate::encoding`]).
-//!
-//! `esc` writes each `0x00` as `0x00 0xFF` and ends the key with `0x00 0x01`. No escaped key is a
-//! prefix of another, so a key's versions are contiguous and keys sort in user-key order. Without
-//! the terminator, versions of `k10` would sort among those of `k1`. A Lock key has no timestamp,
-//! so it needs no terminator and already sorts the same way.
+//! `esc` writes `0x00` as `0x00 0xFF` and ends the key with `0x00 0x01`, so that versions of `k10`
+//! never sort among those of `k1`.
 
 use crate::encoding::{decode_ts, encode_ts, get_length_prefixed, put_length_prefixed, TS_LEN};
 
@@ -34,7 +30,7 @@ impl Cf {
         }
     }
 
-    /// In id order. SSTable flush relies on it to write globally sorted keys.
+    /// In id order, which keeps a flushed SSTable sorted.
     pub const ALL: [Cf; 3] = [Cf::Default, Cf::Write, Cf::Lock];
 }
 
@@ -42,7 +38,6 @@ const ESCAPE: u8 = 0x00;
 const ESCAPED_ZERO: u8 = 0xFF;
 const TERMINATOR: u8 = 0x01;
 
-/// Build a Default or Write CF key: `esc(user_key) ‖ encode_ts(ts)`.
 pub fn encode_data_key(user_key: &[u8], ts: u64) -> Vec<u8> {
     let zeros = user_key.iter().filter(|b| **b == ESCAPE).count();
     let mut k = Vec::with_capacity(user_key.len() + zeros + 2 + TS_LEN);
@@ -57,20 +52,17 @@ pub fn encode_data_key(user_key: &[u8], ts: u64) -> Vec<u8> {
     k
 }
 
-/// Split a Default or Write CF key into `(esc(user_key), ts)`. `None` if it is too short.
 fn split_data_key(key: &[u8]) -> Option<(&[u8], u64)> {
     let (escaped, ts) = key.split_at(key.len().checked_sub(TS_LEN)?);
     Some((escaped, decode_ts(ts)))
 }
 
-/// The timestamp of `key` if it is a version of the same user key as `other`. Both are Default or
-/// Write CF keys. Compares the escaped forms, so it does not allocate.
+/// `key`'s timestamp, if it is a version of the same user key as `other`.
 pub fn version_of_same_key(key: &[u8], other: &[u8]) -> Option<u64> {
     let (escaped, ts) = split_data_key(key)?;
     (escaped == split_data_key(other)?.0).then_some(ts)
 }
 
-/// Decode a Default or Write CF key into `(user_key, ts)`. `None` if it is malformed.
 pub fn decode_data_key(key: &[u8]) -> Option<(Vec<u8>, u64)> {
     let (escaped, ts) = split_data_key(key)?;
     let mut rest = escaped.strip_suffix(&[ESCAPE, TERMINATOR])?.iter();
@@ -84,8 +76,7 @@ pub fn decode_data_key(key: &[u8]) -> Option<(Vec<u8>, u64)> {
     Some((user_key, ts))
 }
 
-/// The smallest `cf` key that can belong to `user_key` or anything after it. It turns a range of
-/// user keys into a range of `cf` keys.
+/// The smallest `cf` key that can belong to `user_key` or anything after it.
 pub fn lower_bound(cf: Cf, user_key: &[u8]) -> Vec<u8> {
     match cf {
         Cf::Default | Cf::Write => encode_data_key(user_key, u64::MAX),
@@ -93,7 +84,6 @@ pub fn lower_bound(cf: Cf, user_key: &[u8]) -> Vec<u8> {
     }
 }
 
-/// The Write CF value: the `start_ts` that locates the data in the Default CF.
 #[inline]
 pub fn encode_write_value(start_ts: u64) -> [u8; 8] {
     start_ts.to_be_bytes()
@@ -105,7 +95,6 @@ pub fn decode_write_value(bytes: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(arr))
 }
 
-/// A Default CF value. `Delete` is a tombstone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     Put(Vec<u8>),
@@ -141,7 +130,6 @@ impl Value {
         matches!(self, Value::Delete)
     }
 
-    /// The value, or `None` for a tombstone.
     #[inline]
     pub fn into_option(self) -> Option<Vec<u8>> {
         match self {
@@ -158,10 +146,7 @@ pub enum LockKind {
     Delete = 1,
 }
 
-/// A Percolator lock, stored in the Lock CF under `user_key`.
-///
-/// Every lock names its transaction's `primary` key; the primary's own lock names itself. `ttl` is
-/// an absolute expiry timestamp, not a duration. A reader past it may roll the lock back.
+/// `ttl` is an absolute expiry timestamp. A reader past it may roll the lock back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lock {
     pub primary: Vec<u8>,
@@ -196,7 +181,6 @@ impl Lock {
         Some(Lock { primary, start_ts, ttl, kind })
     }
 
-    /// Whether `this_key` is the transaction's primary.
     #[inline]
     pub fn is_primary(&self, this_key: &[u8]) -> bool {
         self.primary == this_key

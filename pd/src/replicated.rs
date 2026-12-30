@@ -1,14 +1,6 @@
-//! PD-on-Raft: PD's authoritative state as a replicated state machine.
-//!
-//! A PD group can lose its leader and resume from the committed state. The replicated state is:
-//!
-//! * the TSO high-water ([`PdCmd::ReserveTs`]). The leader raises it through Raft before handing
-//!   out any timestamp below it, and a new leader resumes from it, so no timestamp is reissued.
-//! * node placement ([`PdCmd::Heartbeat`]), so every replica shares one routing view.
-//! * the table catalog and region table ([`PdCmd::DeclareTable`]).
-//!
-//! The command codec ([`PdCmd`]), state machine ([`PdFsm`]) and driver ([`PdReplica`]) are
-//! transport-free. [`crate::raft_group`] runs them over gRPC.
+//! PD's state as a replicated state machine: the timestamp high-water, node placement, and the
+//! table catalog. A new leader resumes from the committed state, so no timestamp is ever reissued.
+//! This module is transport-free; [`crate::raft_group`] runs it over gRPC.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -25,39 +17,32 @@ use crate::region::{
 };
 use crate::{Health, Membership, PlacedRegion, Regime, ReplicaSet};
 
-/// How far past the current need a `ReserveTs` raises the high-water. Larger means fewer Raft
-/// round-trips, but more timestamps skipped on a failover.
+/// How far a `ReserveTs` raises the high-water. Larger means fewer Raft round trips, but more
+/// timestamps skipped on a failover.
 const RESERVE_WINDOW: u64 = 1 << 16;
 
-/// Marks the snapshot's node-store section. An older snapshot has the region table's `next_id`
-/// here, which cannot realistically equal this ASCII value.
+/// Marks the snapshot's node-store section. An older snapshot has `next_id` here, which cannot
+/// realistically equal this value.
 const STORES_TAG: &[u8; 8] = b"arcuxSTR";
 
-/// How many voters PD grows each region to unless `--replicas` says otherwise.
 pub const DEFAULT_REPLICAS: usize = 3;
 
-/// A command in PD's replicated log. Every replica applies the same sequence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PdCmd {
-    /// Raise the TSO high-water to `upper`. The leader commits this before serving any timestamp
-    /// `< upper`, so the high-water bounds every timestamp handed out.
+    /// Committed before the leader serves any timestamp below `upper`.
     ReserveTs { upper: u64 },
-    /// Declare a table: allocate its id, carve its range out of the region table and bump the
-    /// catalog version. A name that already exists is a no-op.
+    /// A name that already exists is a no-op.
     DeclareTable { name: String, regime: Regime },
-    /// Record a data node's heartbeat: its `address`, the `regions` it reports, and the leader's
-    /// wall clock `now` in ms, which tells this heartbeat from the last.
+    /// `now` is the leader's wall clock in ms, which tells this heartbeat from the last.
     Heartbeat {
         node_id: u64,
         address: String,
         regions: Vec<ReplicaSet>,
         now: u64,
-        /// The data directory's store id ([`crate::format::claim_identity`]), or empty if the node
-        /// sent none. The first one seen for a node id is bound to it for good.
+        /// Empty if the node sent none. The first one seen for a node id is bound to it for good.
         store_id: String,
     },
-    /// Lower a node's health ([`Membership::mark`]). It decides who founds a region and who is
-    /// replaced, so every replica must agree on it.
+    /// Through the log, because every replica must agree on who founds and who is replaced.
     Mark(Heard),
 }
 
@@ -106,7 +91,6 @@ impl PdCmd {
         out
     }
 
-    /// Inverse of [`encode`](Self::encode); `None` on a malformed payload.
     pub fn decode(bytes: &[u8]) -> Option<PdCmd> {
         let mut pos = 0;
         let tag = *bytes.get(pos)?;
@@ -144,7 +128,6 @@ impl PdCmd {
     }
 }
 
-/// A region's Raft voters, as PD last learned them.
 #[derive(Clone, Default)]
 struct RegionMembers {
     voters: Vec<u64>,
@@ -152,38 +135,30 @@ struct RegionMembers {
     index: u64,
 }
 
-/// PD's replicated state machine. Every method takes `&self`, so gRPC handlers can read it while
-/// the driver applies committed entries through the same `Arc`.
 pub struct PdFsm {
     members: Membership,
-    /// The committed TSO high-water: an exclusive bound on timestamps handed out. Never decreases.
+    /// Above every timestamp handed out. Never decreases.
     tso_upper: AtomicU64,
-    /// The authoritative region table. It is in memory and deterministic, so every replica carves
-    /// identical regions with identical ids.
+    /// Deterministic, so every replica carves identical regions with identical ids.
     regions: RegionRegistry,
-    /// Declared tables, in declaration order. A region's regime is derived from this through the
-    /// table id in its start key, and is not stored per region.
+    /// In declaration order. A region's regime comes from here, through its table id.
     catalog: Mutex<Vec<Table>>,
-    /// The next table id to hand out. Bumped only inside [`PdFsm::apply`]: log order makes every
-    /// replica allocate the same ids, and a re-proposed declaration cannot take two.
+    /// Bumped only inside [`PdFsm::apply`], so every replica allocates the same ids.
     next_table_id: AtomicU32,
-    /// The catalog version, bumped on every new table and every change to the nodes or voters.
     /// Nodes ignore an assignment whose version they have already applied.
     version: AtomicU64,
     /// Each region's actual Raft voters, by region id.
     ///
-    /// Set in `apply` when the region is founded, and after that only from its leader's reports. It
-    /// must not be recomputed from the live nodes: nodes reconciling at different times could then
-    /// found the same region with different voters.
+    /// Set when the region is founded, then only from its leader's reports. Recomputing it from the
+    /// live nodes could found the same region twice with different voters.
     ///
-    /// An AP region has no leader to report. PD adds replicas to it here, and never removes one: a
-    /// lost node may hold writes that no other node has.
+    /// An AP region has no leader to report, so PD adds replicas here. It never removes one: a lost
+    /// node may hold writes that no other node has.
     region_members: Mutex<BTreeMap<u64, RegionMembers>>,
-    /// The store each node id was first heard from. Bound once in `apply` and never rebound, so a
-    /// second process or a reused disk cannot vote as that node.
+    /// Bound once and never rebound, so a second process or a reused disk cannot vote as that node.
     stores: Mutex<BTreeMap<u64, String>>,
-    /// The voter count each region is grown to. This is configuration, not replicated state, so
-    /// every PD replica must be started with the same value.
+    /// The voter count each region grows to. Not replicated, so every PD replica must be started
+    /// with the same value.
     replicas: AtomicUsize,
 }
 
@@ -192,18 +167,14 @@ impl PdFsm {
         PdFsm {
             members: Membership::new(),
             tso_upper: AtomicU64::new(0),
-            // One whole-keyspace region, which matches a fresh node and gives `split` something to
-            // carve from.
             regions: RegionRegistry::in_memory(),
-            // `default` always exists and owns the region above, so an omitted table name resolves
-            // even before any declaration.
             catalog: Mutex::new(vec![Table {
                 id: DEFAULT_TABLE_ID,
                 name: DEFAULT_TABLE_NAME.to_string(),
                 regime: Regime::Cp,
             }]),
             next_table_id: AtomicU32::new(DEFAULT_TABLE_ID + 1),
-            // Not 0: a node reads version 0 as "PD holds no catalog, nothing to adopt".
+            // Not 0: a node reads version 0 as "PD holds no catalog".
             version: AtomicU64::new(1),
             region_members: Mutex::new(BTreeMap::new()),
             stores: Mutex::new(BTreeMap::new()),
@@ -211,19 +182,17 @@ impl PdFsm {
         }
     }
 
-    /// Set the replication target. Values below 1 become 1.
     pub fn set_replicas(&self, n: usize) {
         self.replicas.store(n.max(1), Ordering::SeqCst);
     }
 
-    /// The replication target. Sent with an assignment, because `desired` alone cannot tell a
-    /// complete one-node cluster from the first node of three.
+    /// Sent with an assignment, because `desired` cannot tell a complete one-node cluster from the
+    /// first node of three.
     pub fn replicas(&self) -> usize {
         self.replicas.load(Ordering::SeqCst)
     }
 
-    /// Apply one committed command. A malformed or empty payload, such as an election no-op, is
-    /// ignored.
+    /// A malformed or empty payload, such as an election no-op, is ignored.
     pub fn apply(&self, bytes: &[u8]) {
         let Some(cmd) = PdCmd::decode(bytes) else { return };
         match cmd {
@@ -232,8 +201,8 @@ impl PdFsm {
                 self.tso_upper.fetch_max(upper, Ordering::SeqCst);
             }
             PdCmd::Heartbeat { node_id, address, regions, now, store_id } => {
-                // The service refuses a conflicting store before proposing. One that raced in must not
-                // take over the node's address either.
+                // A conflicting store that raced past the service's check must not take over the
+                // address.
                 if self.store_conflict(node_id, &store_id).is_some() {
                     return;
                 }
@@ -263,15 +232,12 @@ impl PdFsm {
             }),
             PdCmd::DeclareTable { name, regime } => {
                 self.declare_table(name, regime);
-                // Found the new region with the live nodes, so a table created on a formed cluster
-                // starts fully replicated.
                 self.found_and_grow_regions();
             }
         }
     }
 
-    /// Run `change`, and bump the catalog version if it altered what nodes are told, so that they
-    /// pick it up.
+    /// Run `change`, and bump the catalog version if it altered what nodes are told.
     fn bumping_version(&self, change: impl FnOnce()) {
         let told = || {
             let regions: Vec<_> =
@@ -285,11 +251,8 @@ impl PdFsm {
         }
     }
 
-    /// Give every region with no members its founding voters: the first `replicas` live nodes in
-    /// node-id order. Give each AP region that is short of `replicas` more live nodes.
-    ///
-    /// On a fresh cluster the first node to register founds `default` alone, and the region grows
-    /// as more nodes join.
+    /// Give every region with no members its founding voters: the first `replicas` live nodes. Give
+    /// each AP region that is short of `replicas` more live nodes.
     fn found_and_grow_regions(&self) {
         let (live, lost) = (self.members.nodes_in(Health::Live), self.members.nodes_in(Health::Lost));
         let mut members = self.region_members.lock().expect("members poisoned");
@@ -309,10 +272,8 @@ impl PdFsm {
         }
     }
 
-    /// Adopt the committed voters a node reports for the CP regions it leads.
-    ///
-    /// A deposed leader may still report an old set. The log index orders the reports: what is
-    /// committed as of an index never changes, so the highest index is the newest.
+    /// Adopt the voters a node reports for the CP regions it leads. The highest log index is the
+    /// newest report, which rules out a deposed leader's.
     fn adopt_voters(&self, node_id: u64, reported: &[ReplicaSet]) {
         let known = self.regions.list();
         let mut members = self.region_members.lock().expect("members poisoned");
@@ -327,7 +288,6 @@ impl PdFsm {
         }
     }
 
-    /// The regions `node_id` is a voter of.
     fn member_of(&self, node_id: u64) -> Vec<u64> {
         let members = self.region_members.lock().expect("members poisoned");
         members.iter().filter(|(_, m)| m.voters.contains(&node_id)).map(|(id, _)| *id).collect()
@@ -335,12 +295,11 @@ impl PdFsm {
 
     /// The replicas PD wants for a region.
     ///
-    /// CP: its members that are not lost, plus live nodes in id order until there are `replicas`.
-    /// A lost member is dropped only if there is a live node to take its place, since without one
-    /// removing it gains nothing.
+    /// CP: its members, with lost ones replaced by live nodes, and more added up to `replicas`. A
+    /// lost member stays until there is a node to take its place.
     ///
     /// AP: its members that are not lost, because waiting for a lost one slows every read. If it
-    /// returns it is a replica again, and hands over any writes only it has.
+    /// returns, it is a replica again and hands over any writes only it has.
     fn desired(&self, regime: Regime, members: &[u64], live: &[u64], lost: &[u64]) -> Vec<u64> {
         let (gone, mut desired): (Vec<u64>, Vec<u64>) = members.iter().partition(|v| lost.contains(v));
         if regime == Regime::Ap {
@@ -357,23 +316,15 @@ impl PdFsm {
         desired
     }
 
-    /// Allocate a table id and carve its range out of the region table.
-    ///
-    /// Ids are handed out in order, so the new range lies in the last region, above every id issued
-    /// so far, and holds no keys yet. One split at `be32(id)` is enough and leaves no gaps:
-    ///
-    /// ```text
-    /// ["", be32(1))  [be32(1), be32(2))  …  [be32(n), be32(n+1))  [be32(n+1), +inf)
-    ///  default        table 1                table n               the new table
-    /// ```
+    /// Allocate a table id and carve its range out of the last region, which holds no keys yet. One
+    /// split at `be32(id)` leaves no gaps.
     fn declare_table(&self, name: String, regime: Regime) {
         if name.is_empty() || name == DEFAULT_TABLE_NAME {
             return; // both name the built-in default table, which is never re-declarable
         }
         let id = {
             let mut catalog = self.catalog.lock().expect("catalog poisoned");
-            // Check the name before allocating, so re-applying an entry cannot consume an id and
-            // make replicas disagree about later tables.
+            // Check the name before allocating, so re-applying an entry cannot consume an id.
             if catalog.iter().any(|t| t.name == name) {
                 return;
             }
@@ -391,7 +342,7 @@ impl PdFsm {
     }
 
     /// The store bound to `node_id`, if it differs from `store_id`: the heartbeat then comes from
-    /// the wrong data directory. `None` if they match, the id is unbound, or `store_id` is empty.
+    /// the wrong data directory.
     pub fn store_conflict(&self, node_id: u64, store_id: &str) -> Option<String> {
         if store_id.is_empty() {
             return None;
@@ -400,13 +351,11 @@ impl PdFsm {
         stores.get(&node_id).filter(|bound| bound.as_str() != store_id).cloned()
     }
 
-    /// The catalog version. It only grows, on every new table and every node or voter change.
     pub fn catalog_version(&self) -> u64 {
         self.version.load(Ordering::SeqCst)
     }
 
-    /// The region table with each region's regime, actual voters and desired voters. Nodes
-    /// reconcile against this.
+    /// Nodes reconcile against this.
     pub fn assignment(&self) -> Vec<ReplicaSet> {
         let (live, lost) = (self.members.nodes_in(Health::Live), self.members.nodes_in(Health::Lost));
         let members = self.region_members.lock().expect("members poisoned").clone();
@@ -422,8 +371,7 @@ impl PdFsm {
             .collect()
     }
 
-    /// A key's regime, from the table id in its prefix. An id with no catalog entry is `Cp`, the
-    /// stronger guarantee.
+    /// An id with no catalog entry is `Cp`, the stronger guarantee.
     pub fn regime_for(&self, key: &[u8]) -> Regime {
         let id = table_id_of(key);
         self.catalog
@@ -435,39 +383,31 @@ impl PdFsm {
             .unwrap_or(Regime::Cp)
     }
 
-    /// All tables, sorted by name. Always includes `default`.
     pub fn catalog(&self) -> Vec<Table> {
         let mut out = self.catalog.lock().expect("catalog poisoned").clone();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
 
-    /// The id of table `name`, if declared. An empty name means `default`.
     pub fn table_id(&self, name: &str) -> Option<TableId> {
         let name = if name.is_empty() { DEFAULT_TABLE_NAME } else { name };
         self.catalog.lock().expect("catalog poisoned").iter().find(|t| t.name == name).map(|t| t.id)
     }
 
-    /// The next id this PD would hand out.
     pub fn next_table_id(&self) -> TableId {
         self.next_table_id.load(Ordering::SeqCst)
     }
 
-    /// The committed TSO high-water: every timestamp handed out so far is below it.
     pub fn tso_upper(&self) -> u64 {
         self.tso_upper.load(Ordering::SeqCst)
     }
 
-    /// Every known node and its address, sent with an assignment so a node can reach its peers.
     pub fn node_addrs(&self) -> Vec<(u64, String)> {
         self.members.node_addrs()
     }
 
-    /// Serialize the applied state for a Raft snapshot.
-    ///
-    /// `tso_upper` must be exact: losing it would let a new leader reissue timestamps and break
-    /// snapshot isolation. The catalog, region table, version and voters must be here too, because
-    /// heartbeats do not rebuild them.
+    /// `tso_upper` must be exact, or a new leader could reissue timestamps. Heartbeats do not
+    /// rebuild the catalog, regions, version or voters, so they must be here too.
     pub fn snapshot(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&self.tso_upper().to_be_bytes());
@@ -489,7 +429,6 @@ impl PdFsm {
             put_ids(&mut out, &m.voters);
             out.extend_from_slice(&m.index.to_be_bytes());
         }
-        // Tagged, so `restore` can also read older snapshots that lack this section.
         let stores = self.stores.lock().expect("stores poisoned").clone();
         out.extend_from_slice(STORES_TAG);
         out.extend_from_slice(&(stores.len() as u32).to_be_bytes());
@@ -502,10 +441,8 @@ impl PdFsm {
         out
     }
 
-    /// Replace this replica's state with a snapshot's. The TSO high-water, table-id allocator and
-    /// version use `fetch_max`, so an older snapshot cannot move them back.
-    ///
-    /// Returns `false` on a malformed image, which changes nothing.
+    /// Uses `fetch_max`, so an older snapshot cannot move the counters back. Returns `false` on a
+    /// malformed image, which changes nothing.
     pub fn restore(&self, bytes: &[u8]) -> bool {
         self.try_restore(bytes).is_some()
     }
@@ -539,7 +476,6 @@ impl PdFsm {
                 stores.insert(get_u64(bytes, &mut pos)?, string(&mut pos)?);
             }
         }
-        // The last part to parse. It replaces the region table only if it is whole.
         if !self.regions.decode_from(&bytes[pos..]) {
             return None;
         }
@@ -549,19 +485,17 @@ impl PdFsm {
         *self.catalog.lock().expect("catalog poisoned") = catalog;
         *self.region_members.lock().expect("members poisoned") = members;
         self.version.fetch_max(version, Ordering::SeqCst);
-        // An allocator that moved back would reissue ids already in use.
         self.next_table_id.fetch_max(next_table_id, Ordering::SeqCst);
         self.tso_upper.fetch_max(upper, Ordering::SeqCst);
         Some(())
     }
 
-    /// Route a key to its owning region and node.
     pub fn route(&self, key: &[u8]) -> Option<PlacedRegion> {
         self.members.route(key)
     }
 
-    /// The regions that concern `node_id`: those it votes for, those PD wants it to join, and those
-    /// it still hosts after being removed, so that it learns to stop.
+    /// The regions `node_id` votes for, should join, or still hosts after being removed, so that it
+    /// learns to stop.
     pub fn assignment_for(&self, node_id: u64) -> Vec<ReplicaSet> {
         self.assignment()
             .into_iter()
@@ -573,7 +507,6 @@ impl PdFsm {
             .collect()
     }
 
-    /// The node registry, for the failure detector.
     pub fn members(&self) -> &Membership {
         &self.members
     }
@@ -585,46 +518,35 @@ impl Default for PdFsm {
     }
 }
 
-/// The output of [`PdReplica::ready`].
 pub struct Ready {
     pub messages: Vec<Message>,
-    /// Log indices that just committed, so a driver can wake the proposals parked on them.
     pub committed: Vec<u64>,
-    /// The [`PdReplica::confirm_leadership`] calls that just succeeded.
     pub confirmed: Vec<u64>,
 }
 
-/// How far the log may run past the last snapshot before compaction. PD's state is small, so
-/// snapshots are cheap.
+/// How far the log may run past the last snapshot.
 const COMPACT_THRESHOLD: u64 = 64;
 
-/// One PD replica: a [`RaftNode`] driving the shared [`PdFsm`]. The caller [`tick`](Self::tick)s,
-/// [`step`](Self::step)s and routes the messages from [`ready`](Self::ready). Tests use in-memory
-/// [`Storage`], a real node a durable log.
+/// A [`RaftNode`] driving the shared [`PdFsm`]. The caller must route the messages from
+/// [`ready`](Self::ready).
 pub struct PdReplica<S: Storage = MemStorage> {
     node: RaftNode<S>,
     fsm: Arc<PdFsm>,
-    /// The next timestamp this leader may hand out. Reset to the committed high-water after each
-    /// election win, once `pending_reset` has applied. That puts it above everything an earlier
-    /// leader issued.
+    /// The next timestamp this leader may hand out. Reset after each election win, once
+    /// `pending_reset` has applied, so it is above everything an earlier leader issued.
     served: u64,
     was_leader: bool,
-    /// Index of the no-op appended on winning an election. While set, this term's entries have not
-    /// applied and the `served` reset is still pending.
+    /// Index of the no-op appended on winning an election, until it applies.
     pending_reset: Option<u64>,
 }
 
 impl PdReplica<MemStorage> {
-    /// An in-memory replica of the `voters` group, for tests. A real node needs
-    /// [`with_storage`](PdReplica::with_storage) to survive a restart.
     pub fn new(id: u64, voters: Vec<u64>) -> PdReplica<MemStorage> {
         PdReplica::with_storage(id, voters, MemStorage::new())
     }
 }
 
 impl<S: Storage> PdReplica<S> {
-    /// A replica backed by `storage`. A durable one is needed to keep the TSO high-water and the
-    /// catalog across a full-cluster restart, since heartbeats do not rebuild them.
     pub fn with_storage(id: u64, voters: Vec<u64>, storage: S) -> PdReplica<S> {
         let node = RaftNode::new(Config::new(id, voters), storage);
         let fsm = Arc::new(PdFsm::new());
@@ -633,9 +555,8 @@ impl<S: Storage> PdReplica<S> {
         replica
     }
 
-    /// Seed the FSM from the stored snapshot, whose entries were compacted away and will never be
-    /// delivered again. Log entries above it replay through [`ready`](Self::ready) once this node
-    /// learns the commit index, which starts at 0 after a restart.
+    /// Seed the FSM from the stored snapshot. Later entries replay through [`ready`](Self::ready)
+    /// once this node learns the commit index.
     fn recover(&mut self) {
         let Some(snap) = self.node.storage().snapshot() else { return };
         self.restore(&snap.data);
@@ -654,8 +575,7 @@ impl<S: Storage> PdReplica<S> {
     pub fn is_leader(&self) -> bool {
         self.node.is_leader()
     }
-    /// Whether this node leads and has applied everything earlier leaders committed. Until then its
-    /// placement and catalog may be out of date.
+    /// Whether this node leads and has applied everything earlier leaders committed.
     pub fn is_ready_leader(&self) -> bool {
         self.node.is_leader() && self.pending_reset.is_none()
     }
@@ -665,39 +585,30 @@ impl<S: Storage> PdReplica<S> {
     pub fn current_term(&self) -> u64 {
         self.node.current_term()
     }
-    /// The shared state machine. Clone the `Arc` to read it from gRPC handlers.
     pub fn fsm(&self) -> &Arc<PdFsm> {
         &self.fsm
     }
 
-    /// Advance the logical clock, which drives elections and heartbeats. Call
-    /// [`ready`](Self::ready) afterwards.
     pub fn tick(&mut self) {
         self.node.tick();
     }
 
-    /// Feed in one inbound Raft message. Call [`ready`](Self::ready) afterwards.
     pub fn step(&mut self, m: Message) {
         self.node.step(m);
     }
 
-    /// The first index the log still holds. It passes 1 once this replica has compacted.
     pub fn first_index(&self) -> u64 {
         self.node.first_index()
     }
 
-    /// Propose a command. The returned index commits once a majority persists it. Errors with
-    /// `NotLeader` if this node is not the leader.
     pub fn propose(&mut self, cmd: &PdCmd) -> Result<u64, ProposeError> {
         self.node.propose(cmd.encode())
     }
 
-    /// Apply newly committed entries to the [`PdFsm`], and return outbound messages and the
-    /// committed indices. Call after every [`tick`](Self::tick), [`step`](Self::step) and
-    /// [`propose`](Self::propose).
+    /// Apply newly committed entries, and return outbound messages and the committed indices. Call
+    /// after every [`tick`](Self::tick), [`step`](Self::step) and [`propose`](Self::propose).
     pub fn ready(&mut self) -> Ready {
-        // On winning an election, append a no-op. Raft commits entries from earlier terms only
-        // through an entry of the current term.
+        // Raft commits entries from earlier terms only through one of the current term.
         let leader_now = self.node.is_leader();
         if leader_now && !self.was_leader {
             self.pending_reset = self.node.propose(Vec::new()).ok();
@@ -707,8 +618,7 @@ impl<S: Storage> PdReplica<S> {
         }
         self.was_leader = leader_now;
 
-        // A snapshot from the leader replaces this replica's log, so adopt it before applying
-        // anything above it.
+        // Adopt a snapshot before applying anything above it.
         if let Some((_index, data)) = self.node.take_snapshot() {
             self.restore(&data);
             self.served = self.served.max(self.fsm.tso_upper());
@@ -717,20 +627,17 @@ impl<S: Storage> PdReplica<S> {
         let mut committed = Vec::new();
         for e in self.node.take_committed() {
             committed.push(e.index);
-            // Skip the election no-op and config changes, which the Raft core already handled.
             if e.entry_type == EntryType::Normal && !e.data.is_empty() {
                 self.fsm.apply(&e.data);
             }
-            // At the no-op, every earlier leader's reservation has applied, so move the timestamp
-            // cursor above them all. A reservation of our own may follow in this same batch, and
-            // must stay usable.
+            // Every earlier leader's reservation has now applied, so move the timestamp cursor
+            // above them. A reservation of our own may follow in this batch, and must stay usable.
             if self.pending_reset == Some(e.index) {
                 self.served = self.fsm.tso_upper();
                 self.pending_reset = None;
             }
         }
 
-        // Compact, so a durable log cannot grow forever and slow down restarts.
         if self.node.last_applied() + 1 >= self.node.first_index() + COMPACT_THRESHOLD {
             self.node.compact(self.node.last_applied(), self.fsm.snapshot());
         }
@@ -740,14 +647,13 @@ impl<S: Storage> PdReplica<S> {
     }
 
     /// Ask a majority whether this node still leads. [`ready`](Self::ready) reports `ctx` in
-    /// `confirmed` once they agree. A lost leadership drops the call.
+    /// `confirmed` once they agree.
     pub fn confirm_leadership(&mut self, ctx: u64) -> Result<(), ProposeError> {
         self.node.read_index(ctx)
     }
 
-    /// Hand out `count` contiguous timestamps and return the first. `None` if this node is not the
-    /// leader, its cursor is not reset yet, or the window is exhausted. Commit
-    /// [`reserve_ts_cmd`](Self::reserve_ts_cmd) and retry.
+    /// Returns the first of `count` contiguous timestamps. `None` if this node cannot serve them
+    /// yet: commit [`reserve_ts_cmd`](Self::reserve_ts_cmd) and retry.
     pub fn hand_out(&mut self, count: u64) -> Option<u64> {
         let count = count.max(1);
         if self.is_ready_leader() && self.served + count <= self.fsm.tso_upper() {
@@ -759,14 +665,11 @@ impl<S: Storage> PdReplica<S> {
         }
     }
 
-    /// The `ReserveTs` to commit before [`hand_out`](Self::hand_out) can serve `count` timestamps.
-    /// It reserves an extra [`RESERVE_WINDOW`] to save Raft round-trips.
     pub fn reserve_ts_cmd(&self, count: u64) -> PdCmd {
         let need = self.served + count.max(1);
         PdCmd::ReserveTs { upper: need.max(self.fsm.tso_upper()) + RESERVE_WINDOW }
     }
 
-    /// The next timestamp this leader would hand out.
     pub fn served(&self) -> u64 {
         self.served
     }
@@ -820,7 +723,6 @@ mod tests {
 
     #[test]
     fn restore_never_regresses_the_watermark() {
-        // Moving the high-water back would let a leader reissue timestamps.
         let fsm = PdFsm::new();
         fsm.apply(&PdCmd::ReserveTs { upper: 9_000 }.encode());
 
@@ -851,7 +753,6 @@ mod tests {
 
     #[test]
     fn the_committed_watermark_survives_a_restart() {
-        // Without a durable log this replica would restart at zero and could reissue timestamps.
         let dir = tempfile::tempdir().unwrap();
         let issued;
         let reserved;
@@ -908,15 +809,12 @@ mod tests {
             assert!(r.first_index() > 1, "the log was compacted, not grown without bound");
         }
 
-        // Reopened: entries below the compaction point are gone, so any state present before this
-        // replica applies anything came from the snapshot.
         let storage = arcux_raft_wal::WalStorage::open(dir.path()).unwrap();
         let mut r = PdReplica::with_storage(1, vec![1], storage);
         let from_snapshot = r.fsm().tso_upper();
         assert!(from_snapshot > 0, "the snapshot alone seeded the watermark");
         assert_eq!(r.fsm().route(b"k").map(|p| p.node_id), Some(7), "and the placement view");
 
-        // The tail above the snapshot replays once the node learns its commit index again.
         elect(&mut r);
         assert_eq!(r.fsm().tso_upper(), reserved, "snapshot plus tail restores the full state");
     }
@@ -997,10 +895,8 @@ mod tests {
     fn the_default_table_exists_before_anything_is_declared() {
         let fsm = PdFsm::new();
         assert_eq!(fsm.table_id(DEFAULT_TABLE_NAME), Some(DEFAULT_TABLE_ID));
-        // An omitted table name resolves to it.
         assert_eq!(fsm.table_id(""), Some(DEFAULT_TABLE_ID));
         assert_eq!(fsm.catalog().len(), 1);
-        // Not 0: a node reads 0 as "PD holds no catalog, nothing to adopt".
         assert_eq!(fsm.catalog_version(), 1);
     }
 
@@ -1012,10 +908,8 @@ mod tests {
         assert_eq!(fsm.table_id("orders"), Some(1));
         assert_eq!(fsm.table_id("clicks"), Some(2));
         assert_eq!(fsm.next_table_id(), 3);
-        // The regime is found from a key's prefix.
         assert_eq!(fsm.regime_for(&table_key(2, b"post7")), Regime::Ap);
         assert_eq!(fsm.regime_for(&table_key(1, b"o1")), Regime::Cp);
-        // An undeclared id defaults to CP.
         assert_eq!(fsm.regime_for(&table_key(9, b"k")), Regime::Cp);
     }
 
@@ -1038,8 +932,7 @@ mod tests {
 
     #[test]
     fn re_applying_a_declaration_does_not_burn_an_id() {
-        // A restart replays the log. If a replay consumed an id, replicas would disagree about
-        // every later table.
+        // If a replay consumed an id, replicas would disagree about every later table.
         let fsm = PdFsm::new();
         let entry = PdCmd::DeclareTable { name: "orders".into(), regime: Regime::Cp }.encode();
         fsm.apply(&entry);
@@ -1068,8 +961,6 @@ mod tests {
         declare(&a, "clicks", Regime::Ap);
         let image = a.snapshot();
 
-        // A follower that is ahead must keep its allocator: reissuing an id would give two tables
-        // the same key range.
         let b = PdFsm::new();
         for name in ["a", "b", "c", "d"] {
             declare(&b, name, Regime::Cp);
@@ -1110,8 +1001,6 @@ mod tests {
         assert!(next + 5 <= r.fsm().tso_upper());
     }
 
-    /// Apply a node's heartbeat. `led` holds the regions it reports leading, each with its voters
-    /// and the log index they are committed as of.
     fn heartbeat(fsm: &PdFsm, node: u64, led: Vec<(u64, Vec<u64>, u64)>) {
         let regions = led
             .into_iter()
@@ -1132,7 +1021,6 @@ mod tests {
         );
     }
 
-    /// Apply a heartbeat from `node` running on data directory `store`.
     fn heartbeat_from(fsm: &PdFsm, node: u64, store: &str) {
         fsm.apply(
             &PdCmd::Heartbeat {
@@ -1161,8 +1049,8 @@ mod tests {
 
     #[test]
     fn later_nodes_are_desired_not_members() {
-        // A later node must join the running group by membership change. Handing it the region as a
-        // founding voter would allow split brain.
+        // A later node must join by membership change: as a founding voter it would allow split
+        // brain.
         let fsm = PdFsm::new();
         heartbeat(&fsm, 1, vec![]);
         heartbeat(&fsm, 2, vec![]);
@@ -1170,7 +1058,6 @@ mod tests {
         let r = default_region(&fsm);
         assert_eq!(r.voters, vec![1], "members are fixed at founding");
         assert_eq!(r.desired, vec![1, 2, 3], "and grown toward the live nodes");
-        // Node 3 is sent the region so it can join, though it is not a member.
         assert_eq!(fsm.assignment_for(3).len(), 1);
     }
 
@@ -1212,11 +1099,9 @@ mod tests {
         heartbeat(&fsm, 2, vec![(id, vec![1, 2], 8)]);
         // Index 0: the change is not committed yet, so it may still be undone.
         heartbeat(&fsm, 1, vec![(id, vec![1, 2, 3, 4], 0)]);
-        // Node 4 is not in the group it reports.
         heartbeat(&fsm, 4, vec![(id, vec![1, 2], 10)]);
         assert_eq!(default_region(&fsm).voters, vec![1, 2, 3]);
 
-        // A later index alone is no news to the nodes.
         heartbeat(&fsm, 1, vec![(id, vec![1, 2, 3], 20)]);
         assert_eq!(default_region(&fsm).voters_index, 20);
         assert_eq!(fsm.catalog_version(), version + 1, "only node 4 registering changed anything");
@@ -1242,17 +1127,14 @@ mod tests {
         heartbeat(&fsm, 4, vec![]);
         assert_eq!(default_region(&fsm).desired, vec![1, 2, 4]);
         assert!(fsm.catalog_version() > before, "the leader must hear of it");
-        // Halfway through the swap, the lost one is still the one to go.
         heartbeat(&fsm, 1, vec![(id, vec![1, 2, 3, 4], 12)]);
         assert_eq!(default_region(&fsm).desired, vec![1, 2, 4]);
         heartbeat(&fsm, 1, vec![(id, vec![1, 2, 4], 13)]);
         assert_eq!(default_region(&fsm).voters, vec![1, 2, 4]);
 
-        // Node 3 returns from a partition, still running its replica. It is told, and stays out.
         heartbeat(&fsm, 3, vec![(id, vec![], 0)]);
         assert_eq!(default_region(&fsm).desired, vec![1, 2, 4]);
         assert_eq!(fsm.assignment_for(3).len(), 1);
-        // Restarted instead, it hosts nothing and is assigned nothing.
         heartbeat(&fsm, 3, vec![]);
         assert!(fsm.assignment_for(3).is_empty());
     }
@@ -1267,7 +1149,6 @@ mod tests {
         heartbeat(&fsm, 1, vec![(id, vec![1, 2, 3], 9)]);
         mark(&fsm, 3, Health::Down);
         assert_eq!(default_region(&fsm).desired, vec![1, 2, 3], "it may just be restarting");
-        // Nor is it handed out as a replacement.
         mark(&fsm, 4, Health::Down);
         mark(&fsm, 3, Health::Lost);
         assert_eq!(default_region(&fsm).desired, vec![1, 2, 3]);
@@ -1338,10 +1219,8 @@ mod tests {
             Some("store-a".to_string()),
             "a second directory claiming node 2 is a conflict"
         );
-        // Even if a conflicting heartbeat is applied, the binding never moves.
         heartbeat_from(&fsm, 2, "store-b");
         assert_eq!(fsm.store_conflict(2, "store-a"), None, "the first store still owns the id");
-        // An older node sends no store id, so there is nothing to compare.
         assert_eq!(fsm.store_conflict(2, ""), None);
         assert_eq!(fsm.store_conflict(9, "store-x"), None, "an unbound id is free");
     }
@@ -1357,15 +1236,13 @@ mod tests {
         assert_eq!(b.store_conflict(1, "store-1"), None);
     }
 
-    /// Older snapshots have the region table where the tag now sits. A PD upgraded over an existing
-    /// directory must still read them.
+    /// Older snapshots have the region table where the tag now sits, and must still be readable.
     #[test]
     fn a_snapshot_from_before_store_bindings_still_restores() {
         let a = PdFsm::new();
         heartbeat(&a, 1, vec![]);
         declare(&a, "orders", Regime::Cp);
         let mut old = a.snapshot();
-        // Cut out the tagged section: the tag and a zero count.
         let at = old.windows(STORES_TAG.len()).position(|w| w == STORES_TAG).expect("tag present");
         old.drain(at..at + STORES_TAG.len() + 4);
 
@@ -1375,7 +1252,6 @@ mod tests {
         assert_eq!(b.store_conflict(1, "anything"), None, "no bindings, so no false conflicts");
     }
 
-    /// Older entries in a durable PD log carry no store id.
     #[test]
     fn a_heartbeat_encoded_without_a_store_id_still_decodes() {
         let cmd = PdCmd::Heartbeat {
@@ -1390,8 +1266,7 @@ mod tests {
         assert_eq!(PdCmd::decode(&old), Some(cmd), "decodes with an empty store id");
     }
 
-    /// Which nodes are live decides who founds a region, so it must come from the log. Replicas that
-    /// disagreed could tell two sets of nodes to found the same region.
+    /// Replicas that disagreed on who is live could found the same region twice.
     #[test]
     fn only_a_committed_mark_takes_a_node_out_of_new_regions() {
         let (a, b) = (PdFsm::new(), PdFsm::new());
@@ -1406,7 +1281,6 @@ mod tests {
         assert_eq!(voters(&a), voters(&b));
     }
 
-    /// A second process under a node id already in use must not redirect the node's traffic to it.
     #[test]
     fn a_conflicting_store_cannot_take_over_the_address() {
         let fsm = PdFsm::new();

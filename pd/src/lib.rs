@@ -1,12 +1,5 @@
-//! The Placement Driver (PD): the cluster's coordination authority.
-//!
-//! PD hands out the timestamps that order transactions, owns the table catalog and region
-//! placement, and routes keys to nodes. Data nodes and KV clients both call it over the
-//! `pd.PdService` gRPC contract.
-//!
-//! [`replicated`] keeps PD's state in a state machine ([`PdFsm`]) driven by [`arcux_raft`], so losing
-//! a leader loses no placement and reissues no timestamp. [`raft_group`] and [`raft_server`] run it
-//! over gRPC. A single PD is a group of one.
+//! The Placement Driver (PD): hands out timestamps, owns the table catalog and region placement,
+//! and routes keys to nodes. Its state is replicated with Raft; a single PD is a group of one.
 
 pub mod cluster;
 pub mod convert;
@@ -26,8 +19,7 @@ pub use region::{
 };
 pub use replicated::{PdCmd, PdFsm, PdReplica, Ready};
 
-/// Bind a server's listening socket, with a readable error when the port is already taken. `what`
-/// names the program in that error.
+/// Bind a socket, with a readable error when the port is already taken.
 pub async fn bind(addr: std::net::SocketAddr, what: &str) -> std::io::Result<tokio::net::TcpListener> {
     tokio::net::TcpListener::bind(addr).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse {

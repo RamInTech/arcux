@@ -1,7 +1,4 @@
-//! Data-block entry codec.
-//!
-//! A block is a run of `[klen:u32][key][vlen:u32][value]` entries in ascending key order. Keys are
-//! storage keys (`cf_id ‖ cf_key`); values are [`crate::memtable::MemValue`] encodings.
+//! Data block: `[klen:u32][key][vlen:u32][value]` entries in ascending key order.
 
 use crate::encoding::{get_length_prefixed, put_length_prefixed};
 
@@ -10,7 +7,6 @@ pub fn encode_entry(buf: &mut Vec<u8>, key: &[u8], value: &[u8]) {
     put_length_prefixed(buf, value);
 }
 
-/// Iterate `(key, value)` over a block whose CRC trailer is already stripped.
 pub fn entries(block: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     let mut pos = 0usize;
     std::iter::from_fn(move || {

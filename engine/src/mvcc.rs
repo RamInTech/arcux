@@ -1,33 +1,22 @@
-//! MVCC snapshot reads and Percolator lock resolution.
+//! MVCC snapshot reads and lock resolution.
 //!
-//! A read at `read_ts` takes three steps:
-//!
-//! 1. Lock CF: a lock with `start_ts <= read_ts` could hide a commit in this snapshot, so [resolve
-//!    it](Engine::resolve_lock) and retry.
-//! 2. Write CF: find the newest commit with `commit_ts <= read_ts`, which gives a `start_ts`.
-//! 3. Default CF: read the value at `(key, start_ts)`.
-//!
-//! Resolving a leftover lock means asking its primary: roll the key forward if the primary
-//! committed, back if the transaction is dead, or wait if it is still alive. Crash recovery of
-//! transactions needs nothing else.
+//! A read checks the Lock CF, finds the newest visible commit in the Write CF, then reads its value
+//! from the Default CF. A leftover lock is resolved by asking its primary: roll forward if that
+//! committed, back if it is dead, or wait. Transactions need no other crash recovery.
 
 use crate::db::Engine;
 use crate::error::{Error, Result};
 use crate::keys::{encode_data_key, Cf, Lock, Value};
 
-/// A transaction's fate, as decided by its primary key. The primary may be in another region, so
-/// this is also what a `CheckTxnStatus` RPC returns.
+/// A transaction's fate, as decided by its primary key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxnStatus {
-    /// Committed at this `commit_ts`: roll the key forward.
     Committed(u64),
-    /// No live lock and no commit record: roll the key back.
     RolledBack,
-    /// The primary is still locked: wait. `ttl` is its absolute expiry timestamp.
+    /// `ttl` is an absolute expiry timestamp.
     Locked { ttl: u64 },
 }
 
-/// A read view at a fixed timestamp.
 pub struct Snapshot<'a> {
     engine: &'a Engine,
     read_ts: u64,
@@ -47,8 +36,8 @@ impl Engine {
         Snapshot { engine: self, read_ts }
     }
 
-    /// The value committed for `user_key` as of `read_ts`. `None` if there is no visible version or
-    /// it is a tombstone. Resolves leftover locks, which writes to the engine.
+    /// `None` if there is no visible version or it is a tombstone. Resolves leftover locks, which
+    /// writes to the engine.
     pub fn mvcc_get(&self, user_key: &[u8], read_ts: u64) -> Result<Option<Vec<u8>>> {
         for _ in 0..8 {
             let Some(lock_bytes) = self.get_cf_raw(Cf::Lock, user_key)? else {
@@ -63,9 +52,8 @@ impl Engine {
         self.read_committed(user_key, read_ts)
     }
 
-    /// Like [`mvcc_get`](Self::mvcc_get) but never writes: a lock with `start_ts <= read_ts`
-    /// returns `Err(KeyIsLocked)` for the caller to retry. Replicated reads must use this.
-    /// Resolving a lock is a write, and a write outside Raft would make replicas diverge.
+    /// Like [`mvcc_get`](Self::mvcc_get), but returns `Err(KeyIsLocked)` instead of resolving a
+    /// lock. Replicated reads must use this: a write outside Raft would make replicas diverge.
     pub fn mvcc_get_unresolved(&self, user_key: &[u8], read_ts: u64) -> Result<Option<Vec<u8>>> {
         if let Some(lock_bytes) = self.get_cf_raw(Cf::Lock, user_key)? {
             let lock = Lock::decode(&lock_bytes).ok_or_else(|| Error::corruption("lock decode"))?;
@@ -79,7 +67,7 @@ impl Engine {
         self.read_committed(user_key, read_ts)
     }
 
-    /// Steps 2 and 3 of a read. The caller has already dealt with any shadowing lock.
+    /// The caller must already have dealt with any lock.
     pub(crate) fn read_committed(&self, user_key: &[u8], read_ts: u64) -> Result<Option<Vec<u8>>> {
         let Some((_, start_ts)) = self.newest_commit(user_key, read_ts)? else {
             return Ok(None);
@@ -94,8 +82,7 @@ impl Engine {
         }
     }
 
-    /// The fate of the transaction that owns `primary` at `start_ts`. If its lock has expired, this
-    /// rolls the primary back first, so the verdict is durable before anyone acts on it.
+    /// Rolls the primary back first if its lock has expired, so the verdict is durable.
     pub fn check_txn_status(&self, primary: &[u8], start_ts: u64, now_ts: u64) -> Result<TxnStatus> {
         let primary_lock = match self.get_cf_raw(Cf::Lock, primary)? {
             Some(b) => Some(Lock::decode(&b).ok_or_else(|| Error::corruption("primary lock decode"))?),
@@ -112,16 +99,14 @@ impl Engine {
             }
         }
 
-        // Not locked by this transaction, so it either committed or aborted.
         match self.find_commit_ts(primary, start_ts)? {
             Some(commit_ts) => Ok(TxnStatus::Committed(commit_ts)),
             None => Ok(TxnStatus::RolledBack),
         }
     }
 
-    /// Like [`check_txn_status`](Self::check_txn_status) but never writes. A lock held by
-    /// `start_ts` is [`TxnStatus::Locked`] even if its TTL has expired. The caller decides on
-    /// expiry, because in a replicated region the rollback must go through Raft.
+    /// Like [`check_txn_status`](Self::check_txn_status), but never writes, so an expired lock is
+    /// still [`TxnStatus::Locked`]. In a replicated region the rollback must go through Raft.
     pub fn check_txn_status_peek(&self, primary: &[u8], start_ts: u64) -> Result<TxnStatus> {
         if let Some(b) = self.get_cf_raw(Cf::Lock, primary)? {
             let plock = Lock::decode(&b).ok_or_else(|| Error::corruption("primary lock decode"))?;
@@ -135,11 +120,8 @@ impl Engine {
         }
     }
 
-    /// Resolve a leftover lock on `key`. The primary must be in this engine; across regions, the
-    /// caller asks the primary's region instead.
+    /// The primary must be in this engine.
     pub(crate) fn resolve_lock(&self, key: &[u8], lock: &Lock, now_ts: u64) -> Result<()> {
-        // Both rolls are idempotent and conditional, so this is also correct when `key` is the
-        // primary.
         match self.check_txn_status(&lock.primary, lock.start_ts, now_ts)? {
             TxnStatus::Committed(commit_ts) => self.roll_forward(key, lock.start_ts, commit_ts)?,
             TxnStatus::RolledBack => self.roll_back(key, lock.start_ts)?,
@@ -153,8 +135,7 @@ impl Engine {
         Ok(())
     }
 
-    /// The `commit_ts` of the primary's commit record for `start_ts`, scanning newest to oldest.
-    /// `None` if there is none (aborted or still pending).
+    /// When the transaction that started at `start_ts` committed `primary`, if it did.
     pub(crate) fn find_commit_ts(&self, primary: &[u8], start_ts: u64) -> Result<Option<u64>> {
         let mut max_ts = u64::MAX;
         while let Some((commit_ts, started)) = self.newest_commit(primary, max_ts)? {
@@ -167,12 +148,10 @@ impl Engine {
         Ok(None)
     }
 
-    /// Commit `key`, only if its lock still belongs to `start_ts`.
     fn roll_forward(&self, key: &[u8], start_ts: u64, commit_ts: u64) -> Result<()> {
         self.resolve_commit(key, start_ts, commit_ts).map(|_| ())
     }
 
-    /// Roll `key` back, only if its lock still belongs to `start_ts`.
     fn roll_back(&self, key: &[u8], start_ts: u64) -> Result<()> {
         self.resolve_rollback(key, start_ts)
     }
@@ -196,7 +175,6 @@ mod tests {
             Err(Error::KeyIsLocked(_)) => {}
             other => panic!("expected KeyIsLocked, got {other:?}"),
         }
-        // A snapshot older than the lock is not blocked by it.
         assert_eq!(e.mvcc_get_unresolved(b"k", 5).unwrap(), None);
 
         e.resolve_commit(b"k", 10, 15).unwrap();

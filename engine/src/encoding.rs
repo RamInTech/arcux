@@ -1,12 +1,9 @@
 //! Encoding helpers shared by the WAL, SSTable and key codecs.
 //!
-//! Timestamps are stored descending, as big-endian `u64::MAX - ts`. A larger `ts` then sorts
-//! earlier in byte order, so the newest version visible at `read_ts` is one forward seek to
-//! `encode_ts(read_ts)`.
+//! Timestamps are stored as `u64::MAX - ts`, so newer versions sort first.
 
 pub const TS_LEN: usize = 8;
 
-/// Encode a timestamp so newer ones sort first.
 #[inline]
 pub fn encode_ts(ts: u64) -> [u8; TS_LEN] {
     (u64::MAX - ts).to_be_bytes()
@@ -20,15 +17,13 @@ pub fn decode_ts(bytes: &[u8]) -> u64 {
     u64::MAX - u64::from_be_bytes(buf)
 }
 
-/// Append `[len:u32 BE][bytes]` to `buf`.
 #[inline]
 pub fn put_length_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     buf.extend_from_slice(bytes);
 }
 
-/// Read a length-prefixed slice at `*pos` and advance `*pos`. `None` means truncated input, and
-/// leaves `*pos` unchanged.
+/// Read a length-prefixed slice at `*pos` and advance it. `None` means truncated input.
 pub fn get_length_prefixed<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     let start = *pos;
     if start + 4 > buf.len() {

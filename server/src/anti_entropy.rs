@@ -1,24 +1,11 @@
-//! AP anti-entropy: the reconcile core.
-//!
-//! AP writes are acked after the local apply and fanned out best-effort ([`crate::ap`]), so a peer
-//! that was down at write time misses them. Replicas periodically compare data and heal the
-//! differences:
-//!
-//! 1. Each replica hashes its data into [`LEAVES`] buckets, chosen by key, and exchanges the
-//!    hashes.
-//! 2. [`diff`] compares the two as Merkle trees to find the buckets that differ.
-//! 3. Only those buckets' entries are fetched, and [`to_adopt`] keeps the Last-Writer-Wins winners.
-//!
-//! This module has no engine or gRPC dependency, so its decisions are deterministically testable.
-//! The server supplies the data and the `ApDigest` / `ApFetch` RPCs.
+//! AP anti-entropy: finds and heals writes a replica missed. Replicas hash their data into
+//! [`LEAVES`] buckets, compare the hashes, and fetch only the buckets that differ.
 
 use std::collections::HashMap;
 
-/// Number of Merkle leaves (buckets). Must be a power of two so the tree is balanced. More leaves
-/// mean less data re-fetched per differing key, but a bigger digest.
+/// Must be a power of two so the Merkle tree is balanced.
 pub const LEAVES: usize = 256;
 
-/// One key's latest AP version on a replica: a value or a tombstone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Version {
     pub key: Vec<u8>,
@@ -28,19 +15,16 @@ pub struct Version {
     pub is_delete: bool,
 }
 
-/// One hash per bucket of a replica's data, exchanged over the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Digest {
     pub leaves: Vec<u64>,
 }
 
-/// The leaf a key falls in. Hashes the key only, so every replica agrees on the bucket.
 pub fn bucket_of(key: &[u8]) -> usize {
     (fnv1a(key) as usize) % LEAVES
 }
 
-/// Build the digest of `versions`. Each leaf hashes its `(key, version)` pairs in key order, so the
-/// result does not depend on input order. Values are not hashed.
+/// Hashes `(key, version)` pairs in key order, so input order does not matter.
 pub fn digest(versions: &[Version]) -> Digest {
     let mut buckets: Vec<Vec<(&[u8], u64)>> = vec![Vec::new(); LEAVES];
     for v in versions {
@@ -61,8 +45,7 @@ pub fn digest(versions: &[Version]) -> Digest {
     Digest { leaves }
 }
 
-/// A balanced binary Merkle tree stored as a heap array: `nodes[1]` is the root, and node `i`'s
-/// children are `2i` and `2i + 1`.
+/// Stored as a heap array: `nodes[1]` is the root, and node `i`'s children are `2i` and `2i + 1`.
 pub struct MerkleTree {
     nodes: Vec<u64>,
 }
@@ -82,7 +65,6 @@ impl MerkleTree {
         self.nodes[1]
     }
 
-    /// The leaves whose hashes differ from `other`'s, skipping subtrees that already match.
     fn differing_leaves(&self, other: &MerkleTree) -> Vec<usize> {
         let mut out = Vec::new();
         let mut stack = vec![1usize];
@@ -102,14 +84,11 @@ impl MerkleTree {
     }
 }
 
-/// The buckets that differ between two digests. Empty means the replicas agree.
 pub fn diff(local: &Digest, remote: &Digest) -> Vec<usize> {
     MerkleTree::from_digest(local).differing_leaves(&MerkleTree::from_digest(remote))
 }
 
-/// Last-Writer-Wins merge: the `remote` entries to adopt, because we lack the key or our version
-/// is older. `local` maps our keys to their HLC versions. Equal versions are skipped, so two
-/// different writes with the same stamp are not reconciled.
+/// The `remote` entries to adopt, because we lack the key or our version is older.
 pub fn to_adopt(local: &HashMap<Vec<u8>, u64>, remote: &[Version]) -> Vec<Version> {
     remote
         .iter()
@@ -117,8 +96,6 @@ pub fn to_adopt(local: &HashMap<Vec<u8>, u64>, remote: &[Version]) -> Vec<Versio
         .cloned()
         .collect()
 }
-
-// ---- hashing (FNV-1a: small, dependency-free, deterministic) ---------------------------
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;

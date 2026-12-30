@@ -19,9 +19,8 @@ use crate::request_log::log_kv;
 use crate::wire::*;
 use crate::{anti_entropy, catalog, regime_name, run_blocking, AppState};
 
-/// Lease added to `start_ts` to form an autocommit lock's expiry, in TSO ticks. The TSO keeps
-/// milliseconds above 18 logical bits, so this is about 16 seconds: far longer than the gap between
-/// prewrite and commit.
+/// An autocommit lock's lifetime, about 16 seconds: the TSO keeps milliseconds above 18 logical
+/// bits.
 const AUTOCOMMIT_LEASE: u64 = 1 << 32;
 
 #[derive(Clone)]
@@ -30,8 +29,7 @@ pub struct KvApi {
 }
 
 impl KvApi {
-    /// Create the table through PD, which allocates its id and region. PD replies once a quorum
-    /// hosts the region, so the table is usable when this returns.
+    /// PD replies once a quorum hosts the region, so the table is usable when this returns.
     async fn create_table_via_pd(
         &self,
         name: String,
@@ -60,9 +58,8 @@ impl KvApi {
             .region
             .ok_or_else(|| Status::internal("create_table: PD returned no region"))?;
 
-        // Adopt now, because the caller may write to the table next. The insert covers a failed or
-        // stale `reconcile`. Record the regime PD reports, not the one requested: they differ if
-        // the table already existed.
+        // The caller may write to the table next, so adopt it now. Record the regime PD reports: it
+        // differs from the requested one if the table already existed.
         let _ = self.state.reconcile().await;
         let actual = arcux_pd::convert::regime_from_proto(region.regime).into();
         self.state.tables.insert(catalog::Table { id: resp.table_id, name, regime: actual });
@@ -98,8 +95,7 @@ impl KvService for KvApi {
             return Err(ap_no_txn());
         }
         if self.state.raft.is_some() {
-            // Route by the mutations' region, not the primary's, which may be elsewhere. Each call
-            // carries one region's part of the transaction.
+            // Route by the mutations' region, not the primary's, which may be elsewhere.
             let error = match self.state.group_for_all(req.mutations.iter().map(|m| &m.key)) {
                 Ok(g) => self.state.replicated_prewrite(&g, req).await?,
                 Err(ke) => Some(ke),
@@ -142,8 +138,7 @@ impl KvService for KvApi {
             return Ok(Response::new(kv::CommitResponse { commit_ts: 0, error: Some(ke) }));
         }
         let state = self.state.clone();
-        // Percolator needs `commit_ts` to be allocated after the prewrite, which was an earlier
-        // RPC.
+        // Percolator needs `commit_ts` to be allocated after the prewrite.
         let clock = self.state.clock();
         let commit_ts = run_blocking(move || clock.now()).await??;
         let res = run_blocking(move || {
@@ -182,7 +177,6 @@ impl KvService for KvApi {
                 read_ts: 0,
             }));
         }
-        // AP: any replica can serve the read.
         if let Some(region_id) = self.state.ap_for(&req.key) {
             log_kv(&self.state.tables.snapshot(), region_id, self.state.node_id, "GET (AP, read-repair)", &req.key, 0);
             let res = self.state.ap_read_repair(region_id, &req.key).await?;
@@ -202,9 +196,8 @@ impl KvService for KvApi {
             }));
         }
         if self.state.raft.is_some() {
-            // CP: serve only after a majority confirms this node still leads and it has applied
-            // everything committed by then. A leader cut off from the cluster still believes it
-            // leads, and would return stale values.
+            // A leader cut off from the cluster still believes it leads and would return stale
+            // values, so a majority must confirm it first.
             let err = match self.state.group_for(&req.key) {
                 Some(g) => match g.read_index().await {
                     ReadResult::Ready => None,
@@ -230,8 +223,7 @@ impl KvService for KvApi {
             0,
         );
         let state = self.state.clone();
-        // Resolving a lock is a write that must go through Raft, so a replicated read only reports
-        // it.
+        // Resolving a lock must go through Raft, so a replicated read only reports it.
         let replicated = self.state.raft.is_some();
         let key = req.key.clone();
         // Take the timestamp first: it decides which in-flight writes this read must wait for.
@@ -265,8 +257,6 @@ impl KvService for KvApi {
                 read_ts,
             })),
             Err(e) => {
-                // Return the lock's details so the reader can check the primary's region and drive
-                // `ResolveLock`.
                 if replicated && matches!(e, Error::KeyIsLocked(_)) {
                     if let Some(locked) = self.state.locked_key_error(&key).await? {
                         return Ok(Response::new(kv::GetResponse {
@@ -351,7 +341,6 @@ impl KvService for KvApi {
     ) -> Result<Response<kv::ScanResponse>, Status> {
         let mut req = request.into_inner();
 
-        // If both keys are empty, scan the whole table.
         let whole_table = req.start_key.is_empty() && req.end_key.is_empty();
         let id = self.state.table_id(&req.table)?;
         let (table_start, table_end) = catalog::table_range(id);
@@ -368,12 +357,11 @@ impl KvService for KvApi {
             };
         }
 
-        // A stale route is reported as a gRPC status.
         if self.state.check_context(&req.context, &req.start_key).is_some() {
             return Err(Status::failed_precondition("region stale; re-resolve and rescan"));
         }
-        // The start key's region decides how to read, as in `get`: AP reads the newest versions, CP
-        // needs a confirmed leader, and an unreplicated node may resolve locks.
+        // As in `get`: AP reads the newest versions, CP needs a confirmed leader, and an
+        // unreplicated node may resolve locks.
         let (use_max_ts, resolve) = if self.state.ap_for(&req.start_key).is_some() {
             (true, false)
         } else if self.state.raft.is_some() {
@@ -399,7 +387,7 @@ impl KvService for KvApi {
         } else {
             req.read_ts
         };
-        // As in `get`: without this wait, the scan would silently skip a row still in flight.
+        // Without this wait, the scan would silently skip a row still in flight.
         self.state.await_in_flight(&req.start_key, &req.end_key, read_ts).await?;
         let scanned = run_blocking(move || loop {
             match state.engine.scan(&req.start_key, &req.end_key, read_ts, req.limit as usize, resolve) {
@@ -422,7 +410,6 @@ impl KvService for KvApi {
             }
         };
 
-        // Return the keys as the client wrote them, without the table id prefix.
         let pairs = pairs
             .into_iter()
             .map(|(key, value)| kv::Kv { key: catalog::strip_table_prefix(&key).to_vec(), value })
@@ -430,11 +417,8 @@ impl KvService for KvApi {
         Ok(Response::new(kv::ScanResponse { pairs, error: None }))
     }
 
-    /// Create a table without a restart. PD allocates the id and region, and this node adopts the
-    /// result so the caller can write immediately.
-    ///
-    /// There is no local fallback: nodes choosing ids themselves could give one name two ids, and
-    /// so two key ranges, with nothing to detect it.
+    /// PD allocates the id and region. There is no local fallback: nodes choosing ids themselves
+    /// could give one name two key ranges.
     async fn create_table(
         &self,
         request: Request<kv::CreateTableRequest>,
@@ -456,9 +440,8 @@ impl KvService for KvApi {
                 "create_table: PD allocates table ids, and this node has none — start it with --pd",
             ));
         }
-        // A quick local check; PD makes the authoritative one, since this copy can lag. A re-create
-        // with the same regime still goes to PD, which returns the existing table, so a client can
-        // safely retry after a lost reply.
+        // A quick local check; PD makes the authoritative one. A re-create with the same regime
+        // still goes to PD, so a client can safely retry.
         if let Some(existing) = self.state.tables.snapshot().regime_of(&req.name) {
             if existing != regime {
                 return Err(Status::already_exists(format!(
@@ -471,8 +454,7 @@ impl KvService for KvApi {
         self.create_table_via_pd(req.name, regime).await
     }
 
-    /// List every table in this node's copy of PD's catalog. A table created through another node
-    /// appears once PD's assignment arrives here.
+    /// A table created through another node appears once PD's assignment arrives here.
     async fn list_tables(
         &self,
         _request: Request<kv::ListTablesRequest>,
@@ -490,13 +472,11 @@ impl KvService for KvApi {
                 id: t.id,
             })
             .collect();
-        // Sorted by name.
         tables.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(Response::new(kv::ListTablesResponse { tables }))
     }
 
-    /// PD asks this node to fetch its assignment now rather than at the next heartbeat. The reply
-    /// lists the hosted regions, so PD can tell when a quorum of a new region's voters is ready.
+    /// The reply lists the hosted regions, so PD can tell when a quorum of a new region is ready.
     async fn reconcile(
         &self,
         _request: Request<kv::ReconcileRequest>,
@@ -549,7 +529,6 @@ impl KvService for KvApi {
         let want_keys = req.keys;
         let entries = run_blocking(move || -> Result<Vec<kv::ApEntry>, Error> {
             let mut out = Vec::new();
-            // Specific keys, for read-repair.
             for k in &want_keys {
                 let mut succ = k.clone();
                 succ.push(0);
@@ -559,7 +538,6 @@ impl KvService for KvApi {
                     out.push(kv::ApEntry { key, hlc: ts, value, is_delete });
                 }
             }
-            // Divergent buckets, for anti-entropy.
             if !want_buckets.is_empty() {
                 for (key, ts, value, is_delete) in engine.scan_versions(&start, &end, 0)? {
                     if want_buckets.contains(&anti_entropy::bucket_of(&key)) {
@@ -621,7 +599,6 @@ impl KvService for KvApi {
 }
 
 impl KvApi {
-    /// Run a single-key transaction directly on the engine, for an unreplicated node.
     async fn autocommit(&self, m: Mutation) -> Result<Result<u64, Error>, Status> {
         let state = self.state.clone();
         let res = run_blocking(move || -> Result<Result<u64, Error>, TsoUnavailable> {
@@ -634,8 +611,8 @@ impl KvApi {
             if let Err(e) = txn.prewrite(start_ts.saturating_add(AUTOCOMMIT_LEASE)) {
                 return Ok(Err(e));
             }
-            // Percolator needs this after the prewrite. If the oracle fails here, the lock stays
-            // until its lease expires and a later reader rolls it back.
+            // Percolator needs this after the prewrite. If it fails, the lock stays until its lease
+            // expires.
             let commit_ts = clock.now()?;
             Ok(txn.commit(commit_ts))
         })
@@ -643,8 +620,6 @@ impl KvApi {
         Ok(res?)
     }
 }
-
-// ---- Raft service: each RPC goes to the group its `group_id` names ----
 
 #[derive(Clone)]
 pub struct RaftApi {

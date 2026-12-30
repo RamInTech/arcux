@@ -1,8 +1,4 @@
 //! arcux storage engine: a durable, multi-version, transactional key-value store.
-//!
-//! An append-only WAL with group-commit fsync feeds per-CF skiplist memtables, which flush to
-//! immutable SSTables. MVCC and Percolator transactions sit on top. An acknowledged write survives
-//! `kill -9`.
 
 pub mod batch;
 pub mod clock;

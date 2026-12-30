@@ -1,18 +1,14 @@
 //! In-flight fast-path writes on a leader, which reads must sometimes wait for.
 //!
-//! A CP `put` takes `commit_ts = C` and proposes an already committed write, with no lock. Until it
-//! applies, a transaction with `start_ts = R > C` can read the key and miss the write. If it then
-//! writes the key, Percolator only looks for commits `>= R`, finds none, and silently overwrites
-//! the put.
-//!
-//! So the leader records each fast-path write until it resolves, and a read at `read_ts >= C`
-//! waits. Memory on the leader is enough: a new leader applies every entry from earlier terms
-//! before it serves a read.
+//! A CP `put` takes a commit timestamp and proposes an already committed write, with no lock. Until
+//! it applies, a transaction with a later `start_ts` could read past it, find no conflict, and
+//! silently overwrite it. So a read at or after the write's timestamp waits. A new leader needs no
+//! record: it applies every earlier entry before it serves a read.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-/// Keys with an unresolved fast-path write, each with its timestamps. A key can have several.
+/// Each key with its timestamps. A key can have several.
 #[derive(Default)]
 pub struct InFlight {
     keys: Mutex<BTreeMap<Vec<u8>, Vec<u64>>>,
@@ -23,15 +19,14 @@ impl InFlight {
         Arc::new(InFlight::default())
     }
 
-    /// Record a write to `key` that will commit at or after `ts`. Dropping the guard clears the
-    /// record, whatever the outcome.
+    /// Record a write that will commit at or after `ts`, until the guard is dropped.
     pub fn register(self: &Arc<Self>, key: Vec<u8>, ts: u64) -> InFlightGuard {
         self.keys.lock().expect("in-flight poisoned").entry(key.clone()).or_default().push(ts);
         InFlightGuard { owner: self.clone(), key, ts }
     }
 
-    /// Whether a write in flight in `[start, end)` may commit at or below `read_ts`, so the read
-    /// must wait for it. An empty `end` means the end of the keyspace.
+    /// Whether a write in `[start, end)` may commit at or below `read_ts`. An empty `end` is
+    /// unbounded.
     pub fn blocks_read(&self, start: &[u8], end: &[u8], read_ts: u64) -> bool {
         let keys = self.keys.lock().expect("in-flight poisoned");
         keys.range(start.to_vec()..)
@@ -45,7 +40,6 @@ impl InFlight {
     }
 }
 
-/// Clears its in-flight record when dropped.
 pub struct InFlightGuard {
     owner: Arc<InFlight>,
     key: Vec<u8>,

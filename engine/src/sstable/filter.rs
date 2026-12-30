@@ -1,10 +1,8 @@
-//! A bloom filter over an SSTable's keys, so a lookup can skip a table that cannot hold its key.
+//! A bloom filter, so a lookup can skip an SSTable that cannot hold its key. About 1% of absent
+//! keys still pass, which only costs a wasted block read.
 //!
-//! It never misses a key that was added. It wrongly reports an absent key as present about 1% of
-//! the time, which only costs a wasted block read.
-//!
-//! The hash and the probe positions are part of the file format: changing either needs a new
-//! SSTable magic.
+//! The hash and probe positions are part of the file format: changing them needs a new SSTable
+//! magic.
 
 use crate::encoding::TS_LEN;
 use crate::keys::Cf;
@@ -13,16 +11,12 @@ const BITS_PER_KEY: usize = 10;
 /// About `BITS_PER_KEY * ln 2`, which gives the fewest false positives.
 const PROBES: u64 = 7;
 
-/// The hash a key is added and looked up by.
-///
-/// A Write CF key is hashed without its timestamp, because readers look for any version of a user
-/// key. The other CFs are read by exact key.
+/// A Write key is hashed without its timestamp, because readers look for any version of it.
 pub fn key_hash(cf: Cf, key: &[u8]) -> u64 {
     let key = match cf {
         Cf::Write => &key[..key.len().saturating_sub(TS_LEN)],
         Cf::Default | Cf::Lock => key,
     };
-    // FNV-1a, then a mixing step so that every input bit affects the high half too.
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for &b in [cf as u8].iter().chain(key) {
         h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
@@ -47,7 +41,6 @@ impl Filter {
         Filter { bits }
     }
 
-    /// `None` if `bits` is empty, which no filter is.
     pub fn from_bytes(bits: Vec<u8>) -> Option<Filter> {
         (!bits.is_empty()).then_some(Filter { bits })
     }
@@ -61,8 +54,6 @@ impl Filter {
     }
 }
 
-/// The bits that stand for `hash` in a filter of `len` bytes. Two halves of one hash act as two
-/// hashes, which is as good as `PROBES` separate ones.
 fn positions(hash: u64, len: usize) -> impl Iterator<Item = usize> {
     let (start, step) = (hash & 0xffff_ffff, (hash >> 32) | 1);
     (0..PROBES).map(move |i| ((start + i * step) % (len as u64 * 8)) as usize)

@@ -1,15 +1,8 @@
-//! Single-node Percolator transactions.
+//! Single-node Percolator transactions. The first mutation's key is the primary.
 //!
-//! A transaction is a set of [`Mutation`]s; the key of `mutations[0]` is its primary. Commit is
-//! two-phase:
-//!
-//! * Prewrite every key, primary first: conflict-check, then write the value to the Default CF at
-//!   `start_ts` and a lock to the Lock CF. Any conflict aborts.
-//! * Commit: write the primary's Write record and drop its lock in one atomic batch. This is the
-//!   linearization point. The secondaries are then rolled forward.
-//!
-//! A crash after the primary commits is harmless: a later reader finishes the secondaries through
-//! lock resolution (see [`crate::mvcc`]).
+//! Prewrite writes every value and lock. Committing the primary is the linearization point; the
+//! other keys are then rolled forward, by a later reader if this process dies (see
+//! [`crate::mvcc`]).
 
 use crate::db::Engine;
 use crate::error::{Error, Result};
@@ -38,7 +31,6 @@ pub struct Transaction<'a> {
 }
 
 impl<'a> Transaction<'a> {
-    /// `mutations[0]` becomes the primary. Errors if `mutations` is empty.
     pub fn new(engine: &'a Engine, start_ts: u64, mutations: Vec<Mutation>) -> Result<Transaction<'a>> {
         let Some(first) = mutations.first() else {
             return Err(Error::invalid("transaction needs at least one mutation"));
@@ -54,13 +46,11 @@ impl<'a> Transaction<'a> {
         &self.primary
     }
 
-    /// Phase 1: prewrite all keys. On an error, rolls back the locks already taken and returns it.
-    /// After a crash here, the locks are cleared by TTL-based lock resolution instead.
     pub fn prewrite(&self, ttl: u64) -> Result<()> {
         let mut acquired: Vec<Vec<u8>> = Vec::new();
         let mut result = Ok(());
 
-        // Primary first, so a secondary lock always leads to a primary that was already prewritten.
+        // Primary first, so a secondary lock always leads to a prewritten primary.
         match self
             .engine
             .prewrite_one(&self.primary, &self.mutations[0].value, &self.primary, self.start_ts, ttl)
@@ -80,7 +70,6 @@ impl<'a> Transaction<'a> {
             }
         }
         if result.is_err() {
-            // Conditional rollback, so it never removes a lock another transaction has since taken.
             for k in &acquired {
                 let _ = self.engine.resolve_rollback(k, self.start_ts);
             }
@@ -88,9 +77,8 @@ impl<'a> Transaction<'a> {
         result
     }
 
-    /// Phase 2a: commit the primary. This is the linearization point. Returns the timestamp it
-    /// committed at, which is the earlier one if this is a repeat. Fails with `Conflict` if a
-    /// reader has rolled the transaction back.
+    /// Returns the earlier timestamp if this is a repeat. Fails with `Conflict` if a reader has
+    /// rolled the transaction back.
     pub fn commit_primary(&self, commit_ts: u64) -> Result<u64> {
         if self.engine.resolve_commit(&self.primary, self.start_ts, commit_ts)? {
             return Ok(commit_ts);
@@ -100,8 +88,6 @@ impl<'a> Transaction<'a> {
             .ok_or_else(|| Error::conflict("the transaction's lock expired and it was rolled back"))
     }
 
-    /// Phase 2b: roll the secondaries forward. Acts only on locks that are still ours: a reader may
-    /// have finished a secondary already, and another transaction may have re-locked it.
     pub fn finalize_secondaries(&self, commit_ts: u64) -> Result<()> {
         for m in &self.mutations {
             if m.key == self.primary {
@@ -112,7 +98,6 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
-    /// Commit every key and return the timestamp, as [`commit_primary`](Self::commit_primary) does.
     pub fn commit(&self, commit_ts: u64) -> Result<u64> {
         let commit_ts = self.commit_primary(commit_ts)?;
         self.finalize_secondaries(commit_ts)?;

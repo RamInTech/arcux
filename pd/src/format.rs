@@ -1,34 +1,23 @@
-//! On-disk format and identity markers for a data directory.
-//!
-//! An old directory would open cleanly but be misread, so each directory states its format and an
-//! unrecognized one is refused. There is no migration.
-//!
-//! This lives in `pd` because it is the lowest crate that data nodes and PD share.
+//! On-disk format and identity markers for a data directory. An unrecognized format is refused,
+//! because an old directory would open cleanly but be misread.
 
 use std::io;
 use std::path::Path;
 
 use arcux_engine::fsutil::atomic_write;
 
-/// The current on-disk format. Bump it when a change makes existing directories unreadable.
+/// Bump this when a change makes existing directories unreadable.
 ///
-/// 1. Name-prefixed table keys (`orders/o1`) and a node-declared catalog. Has no marker file.
-/// 2. Numeric table ids: keys are `be32(id) ++ key`, and PD owns the ids and the catalog.
-/// 3. CP timestamps come from PD's oracle, a counter far below the wall-clock timestamps format 2
-///    used. In a format-2 directory new versions would sort beneath old ones, and reads would
-///    return stale values.
-/// 4. Data keys escape and terminate the user key, and `raft.snapshot` holds a region's stored
-///    state rather than its latest values. PD's own files did not change, but PD binds each node id
-///    to its data directory, so fresh node directories need a fresh PD directory too.
+/// 1. Name-prefixed table keys. Has no marker file.
+/// 2. Numeric table ids.
+/// 3. CP timestamps come from PD, far below the wall-clock ones format 2 used.
+/// 4. Data keys escape and terminate the user key, and `raft.snapshot` holds stored state.
 pub const FORMAT: u32 = 4;
 
 const FORMAT_FILE: &str = "format";
 const MARKER_PREFIX: &str = "arcux-format";
 
-/// Check `dir`'s format, stamping it if the directory is new or empty.
-///
-/// A non-empty directory with no marker is format 1 and is refused. `what` names the directory in
-/// errors ("data", "PD data").
+/// Stamp a new directory. A non-empty one with no marker is format 1 and is refused.
 pub fn check_or_init(dir: impl AsRef<Path>, what: &str) -> io::Result<()> {
     let dir = dir.as_ref();
     std::fs::create_dir_all(dir)?;
@@ -67,7 +56,6 @@ pub fn check_or_init(dir: impl AsRef<Path>, what: &str) -> io::Result<()> {
         };
     }
 
-    // No marker: fresh if the directory is empty, format 1 otherwise.
     if dir.read_dir()?.next().is_some() {
         return Err(mismatch(format!(
             "{what} directory '{}' was written by an older arcux: table keys were name-prefixed \
@@ -85,15 +73,10 @@ fn mismatch(msg: String) -> io::Error {
 
 const IDENTITY_FILE: &str = "identity";
 
-/// Bind `dir` to its owner, `role` (`"node"` or `"pd"`) and `id`, and return the directory's
-/// store id: a random token minted on the first claim.
+/// Bind `dir` to its owner and return its store id, a random token.
 ///
-/// A Raft replica is its id and its disk together. The same disk under a second id could vote twice
-/// in one election, and two disks under one id would let a leader count the wrong acknowledgement.
-/// Either breaks Raft's majority overlap, so any other owner is refused.
-///
-/// The store id lets PD tell apart two processes claiming one node id. A directory with no identity
-/// file is adopted by the first id to open it.
+/// The same disk under two ids could vote twice, and two disks under one id would let a leader
+/// count the wrong acknowledgement. Either breaks Raft, so any other owner is refused.
 pub fn claim_identity(dir: impl AsRef<Path>, role: &str, id: u64) -> io::Result<String> {
     let dir = dir.as_ref();
     let path = dir.join(IDENTITY_FILE);
@@ -129,8 +112,7 @@ fn parse_identity(text: &str) -> Option<((String, u64), String)> {
     Some(((role.to_string(), id.trim().parse().ok()?), store))
 }
 
-/// 128 random bits as hex. `RandomState` is seeded from OS randomness, which is enough for a token
-/// that only has to be unique.
+/// `RandomState` is seeded from OS randomness, which is enough for a unique token.
 fn new_store_id() -> String {
     use std::hash::{BuildHasher, Hasher};
     let mut out = String::with_capacity(32);
@@ -162,7 +144,6 @@ mod tests {
 
     #[test]
     fn a_directory_with_data_and_no_marker_is_refused() {
-        // A format-1 data directory has files but no marker.
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("00000000000000000002.wal"), b"old").expect("write");
 
@@ -203,7 +184,6 @@ mod tests {
         let err = claim_identity(dir.path(), "node", 5).expect_err("node 5 must not open node 1's disk");
         let msg = err.to_string();
         assert!(msg.contains("belongs to node 1") && msg.contains("-n 1"), "says whose it is: {msg}");
-        // A PD directory is not a node directory either.
         assert!(claim_identity(dir.path(), "pd", 1).is_err());
     }
 

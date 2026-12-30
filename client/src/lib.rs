@@ -1,11 +1,8 @@
-//! Async gRPC client SDK: the KV RPCs plus [`Client::transact`], which runs a whole transaction.
-//!
-//! Three ways to connect:
+//! Async gRPC client. Connect in one of three ways:
 //!
 //! * [`Client::connect`]: one node, no routing.
 //! * [`Client::connect_cluster`]: a static list of nodes, following the leader.
-//! * [`Client::connect_with_pd`]: region-aware. Each key's region and owning node come from PD and
-//!   are cached. A `RegionStale` or `NotLeader` reply drops the cached route, and the call retries.
+//! * [`Client::connect_with_pd`]: each key's region and node come from PD and are cached.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -21,18 +18,14 @@ use tonic::transport::Channel;
 
 pub use arcux_rpc::kv::Mutation;
 
-/// Lock lifetime used by [`Client::transact`], added to `start_ts`. PD timestamps hold milliseconds
-/// above 18 logical bits, so this is about 16 seconds.
+/// Lock lifetime, about 16 seconds: PD timestamps hold milliseconds above 18 logical bits.
 const DEFAULT_LEASE: u64 = 1 << 32;
 
-/// How long a call keeps looking for a node to serve it. Covers an election (~600ms) and PD learning
-/// of the new leader from its next heartbeat (1s).
+/// How long a call looks for a node to serve it. Covers an election and PD's next heartbeat.
 const ROUTING_PATIENCE: Duration = Duration::from_secs(2);
-/// Pause after every known node has been tried once.
 const ROUTING_PAUSE: Duration = Duration::from_millis(50);
 
-/// How often a read waits for a running transaction to release a lock, and the first wait. Each wait
-/// is twice the last, about 0.6 s in all.
+/// Each wait is twice the last, about 0.6 s in all.
 const MAX_LOCK_WAITS: u32 = 6;
 const LOCK_WAIT: Duration = Duration::from_millis(10);
 
@@ -40,26 +33,19 @@ pub type Result<T> = std::result::Result<T, ClientError>;
 
 #[derive(Debug)]
 pub enum ClientError {
-    /// Connection setup failed. An unreachable node usually shows up as `Rpc` or `Unreachable`
-    /// instead.
+    /// An unreachable node usually shows up as `Rpc` or `Unreachable` instead.
     Transport(tonic::transport::Error),
-    /// The RPC failed with a gRPC status.
     Rpc(tonic::Status),
-    /// The server reported a conflict, a live lock or an invalid request, or the client rejected
-    /// the arguments.
+    /// A conflict, a live lock, or an invalid request.
     Key(String),
-    /// Nodes answered, but none accepted the request as leader. Usually an election is in progress,
-    /// so retry shortly.
+    /// No node accepted the request as leader, usually during an election. Retry shortly.
     NoLeader,
-    /// Cluster mode: no node could serve the call, normally because none could be reached.
+    /// Cluster mode: no node could be reached.
     Unreachable,
-    /// No such table. Raised before the request is sent, because routing needs the table's id.
     UnknownTable(String),
-    /// Direct mode: the node holds no replica of the key's region. Retrying it cannot help; connect
-    /// to a replica, or use cluster or PD mode.
+    /// Direct mode: this node holds no replica of the key's region, so retrying cannot help.
     NotHosted,
-    /// The write was sent but never confirmed, so it may have applied or may still apply. Read the
-    /// key back and decide.
+    /// The write may have applied or may still apply. Read the key back and decide.
     Undetermined(String),
 }
 
@@ -107,27 +93,26 @@ fn key_error(ke: kv::KeyError) -> ClientError {
     ClientError::Key(msg)
 }
 
-/// Whether the route was wrong: the region's epoch moved, or the node is not the leader.
+/// Whether the route was wrong.
 fn is_reroute(ke: &kv::KeyError) -> bool {
     matches!(ke.kind, Some(Kind::RegionStale(_)) | Some(Kind::NotLeader(_)))
 }
 
-/// What it means to send a request twice.
 #[derive(Clone, Copy, PartialEq)]
 enum Effect {
     Read,
-    /// A write that is safe to repeat: the second one finds the first and changes nothing.
+    /// Safe to repeat: the second one changes nothing.
     RepeatableWrite,
-    /// A write that must not be sent again once it may have run.
+    /// Must not be sent again once it may have run.
     Write,
 }
 
-/// Whether the call never got an answer. The request may still have run.
+/// The request may still have run.
 fn no_answer(s: &tonic::Status) -> bool {
     std::error::Error::source(s).is_some() || s.code() == tonic::Code::DeadlineExceeded
 }
 
-/// Whether the node could not even be connected to, so the request certainly never ran.
+/// The request certainly never ran.
 fn never_sent(s: &tonic::Status) -> bool {
     let mut cause = std::error::Error::source(s);
     while let Some(e) = cause {
@@ -139,23 +124,17 @@ fn never_sent(s: &tonic::Status) -> bool {
     false
 }
 
-/// Whether PD has no answer yet but should have one soon.
 fn pd_not_ready(s: &tonic::Status) -> bool {
     matches!(s.code(), tonic::Code::Unavailable | tonic::Code::NotFound)
 }
 
-/// Whether a scan was refused because another node should serve it.
-///
-/// Any other status is the server's answer and is returned as is. Retrying it would hide the real
-/// error behind "no leader".
+/// Any other status is the server's answer. Retrying it would hide the real error.
 fn wrong_node(s: &tonic::Status) -> bool {
     let m = s.message();
     m.starts_with("not the region leader") || m.starts_with("region not hosted") || m.starts_with("region stale")
 }
 
-/// A key as stored and routed: `be32(table_id) ++ key`. Must match `arcux_pd::region::table_key`.
-/// Single-key and scan requests carry the bare key and table name, and the server adds the prefix
-/// itself.
+/// `be32(table_id) ++ key`. Must match `arcux_pd::region::table_key`.
 fn stored_key(id: TableId, key: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + key.len());
     out.extend_from_slice(&id.to_be_bytes());
@@ -163,7 +142,6 @@ fn stored_key(id: TableId, key: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A cached region and the address of the node that owns it. An empty `end` is unbounded.
 #[derive(Clone)]
 struct CachedRegion {
     id: u64,
@@ -179,27 +157,23 @@ impl CachedRegion {
     }
 }
 
-/// Whether two half-open ranges intersect.
 fn ranges_overlap(a: &CachedRegion, b: &CachedRegion) -> bool {
     let a_before_b = !a.end.is_empty() && a.end.as_slice() <= b.start.as_slice();
     let b_before_a = !b.end.is_empty() && b.end.as_slice() <= a.start.as_slice();
     !(a_before_b || b_before_a)
 }
 
-/// PD-backed routing: maps a key to its region and node. Shared across `Client` clones.
 #[derive(Clone)]
 struct Routing {
     pd: PdServiceClient<Channel>,
     /// Sorted by `start`, for binary search.
     cache: Arc<Mutex<Vec<CachedRegion>>>,
-    /// One KV client per node address.
     pool: Arc<Mutex<HashMap<String, KvServiceClient<Channel>>>>,
     /// Used when PD reports a region with no address.
     fallback_kv: Option<String>,
 }
 
 impl Routing {
-    /// The routing context and owning node's client for `key`, from the cache or PD.
     async fn resolve(&self, key: &[u8]) -> Result<(kv::Context, KvServiceClient<Channel>)> {
         if let Some(r) = self.lookup(key) {
             let client = self.client_for(&r.address)?;
@@ -226,7 +200,6 @@ impl Routing {
 
     fn lookup(&self, key: &[u8]) -> Option<CachedRegion> {
         let c = self.cache.lock().unwrap();
-        // Only the last region starting at or before `key` can contain it.
         let idx = c.partition_point(|r| r.start.as_slice() <= key);
         if idx == 0 {
             return None;
@@ -239,7 +212,7 @@ impl Routing {
         }
     }
 
-    /// Cache a region, dropping any it overlaps.
+    /// Drops any region it overlaps.
     fn insert(&self, region: CachedRegion) {
         let mut c = self.cache.lock().unwrap();
         c.retain(|r| !ranges_overlap(r, &region));
@@ -251,7 +224,6 @@ impl Routing {
         self.cache.lock().unwrap().retain(|r| !r.contains(key));
     }
 
-    /// The pooled client for `address`, or for the fallback when `address` is empty.
     fn client_for(&self, address: &str) -> Result<KvServiceClient<Channel>> {
         let address = if address.is_empty() {
             self.fallback_kv
@@ -270,14 +242,11 @@ impl Routing {
     }
 }
 
-/// Leader-following over a static set of endpoints. Sends to the presumed leader and moves to the
-/// next endpoint when that fails. Shared across `Client` clones, so a found leader is remembered.
 #[derive(Clone)]
 struct ClusterRouting {
     endpoints: Vec<String>,
     /// Index into `endpoints` of the presumed leader.
     leader: Arc<Mutex<usize>>,
-    /// Clients by endpoint index.
     pool: Arc<Mutex<HashMap<usize, KvServiceClient<Channel>>>>,
 }
 
@@ -303,7 +272,7 @@ impl ClusterRouting {
     }
 }
 
-/// An async client. Cheap to `clone`: clones share connections and the routing and table caches.
+/// Cheap to `clone`: clones share connections and caches.
 #[derive(Clone)]
 pub struct Client {
     /// Set in PD mode.
@@ -312,15 +281,12 @@ pub struct Client {
     direct: Option<KvServiceClient<Channel>>,
     /// Set in cluster mode.
     cluster: Option<ClusterRouting>,
-    /// Table name to id. Filled from [`list_tables`](Client::list_tables) on a miss and never
-    /// invalidated, because PD never reuses an id.
+    /// Never invalidated, because PD never reuses an id.
     tables: Arc<Mutex<HashMap<String, TableId>>>,
 }
 
-/// A table's id. Mirrors `arcux_pd::region::TableId` to avoid depending on PD.
 pub type TableId = u32;
 
-/// The built-in table an empty name resolves to. Its id is fixed.
 const DEFAULT_TABLE_ID: TableId = 0;
 const DEFAULT_TABLE_NAME: &str = "default";
 
@@ -332,8 +298,7 @@ fn seeded_tables() -> Arc<Mutex<HashMap<String, TableId>>> {
 }
 
 impl Client {
-    /// Direct mode: use the single node at `uri` (e.g. `"http://127.0.0.1:50051"`). The connection
-    /// is made on the first request, so the server need not be up yet.
+    /// Direct mode: use one node. Connects on the first request.
     pub fn connect(uri: impl Into<String>) -> Result<Client> {
         let channel = lazy_channel(&uri.into())?;
         Ok(Client {
@@ -344,8 +309,7 @@ impl Client {
         })
     }
 
-    /// Cluster mode: follow the leader across a static list of node URIs. Reads and single-key
-    /// writes move to the next node on a `NotLeader` reply or an unreachable node.
+    /// Cluster mode: follow the leader across a static list of nodes.
     pub fn connect_cluster(endpoints: Vec<String>) -> Result<Client> {
         if endpoints.is_empty() {
             return Err(ClientError::Key("connect_cluster needs at least one endpoint".into()));
@@ -362,14 +326,12 @@ impl Client {
         })
     }
 
-    /// The endpoint presumed to be the leader. `None` outside cluster mode.
     pub fn current_endpoint(&self) -> Option<String> {
         self.cluster.as_ref().map(|c| c.current_endpoint())
     }
 
-    /// PD mode: send each request to the node that owns its key, as reported by PD. A stale route
-    /// or a dead node makes the client ask PD again. `kv_uri` is used only for
-    /// regions PD reports without an address.
+    /// PD mode: send each request to the node that owns its key. `kv_uri` is used only for regions
+    /// PD reports without an address.
     pub fn connect_with_pd(kv_uri: impl Into<String>, pd_uri: impl Into<String>) -> Result<Client> {
         let pd = PdServiceClient::new(lazy_channel(&pd_uri.into())?);
         let routing = Routing {
@@ -381,7 +343,6 @@ impl Client {
         Ok(Client { routing: Some(routing), direct: None, cluster: None, tables: seeded_tables() })
     }
 
-    /// The routing context (PD mode only) and the client to send `key`'s request to.
     async fn prepare(&self, key: &[u8]) -> Result<(Option<kv::Context>, KvServiceClient<Channel>)> {
         if let Some(c) = &self.cluster {
             return Ok((None, c.current()?));
@@ -395,8 +356,6 @@ impl Client {
         }
     }
 
-    /// Give up on the current route: next node in cluster mode, drop the cached region in PD mode,
-    /// nothing in direct mode.
     fn invalidate(&self, key: &[u8]) {
         if let Some(c) = &self.cluster {
             c.rotate();
@@ -405,9 +364,7 @@ impl Client {
         }
     }
 
-    /// Handle a `NotLeader`/`RegionStale` reply so the caller can retry. In direct mode
-    /// `RegionStale` fails at once: there is no other node to try, and retrying would end in a
-    /// misleading `NoLeader`.
+    /// In direct mode `RegionStale` fails at once, because there is no other node to try.
     fn reroute(&self, key: &[u8], ke: &kv::KeyError) -> Result<()> {
         let direct = self.cluster.is_none() && self.routing.is_none();
         if direct && matches!(ke.kind, Some(Kind::RegionStale(_))) {
@@ -417,8 +374,7 @@ impl Client {
         Ok(())
     }
 
-    /// Run a call that any node can answer. In cluster mode, each endpoint is tried once until one
-    /// responds. The call must be safe to repeat, because a timed-out attempt may have run.
+    /// The call must be safe to repeat, because a timed-out attempt may have run.
     async fn on_any_node<T, F, Fut>(&mut self, mut call: F) -> Result<T>
     where
         F: FnMut(KvServiceClient<Channel>) -> Fut,
@@ -439,8 +395,7 @@ impl Client {
     }
 
     /// Send a request to the node serving `key`, following redirects and skipping dead nodes.
-    /// `error` finds the key error in a reply. An error that a retry cannot fix is left for the
-    /// caller.
+    /// `error` finds the key error in a reply.
     async fn routed<T, F, Fut>(
         &mut self,
         key: &[u8],
@@ -467,7 +422,6 @@ impl Client {
             }
             let (context, kv) = match self.prepare(key).await {
                 Ok(route) => route,
-                // PD itself may be electing a leader, or not know the region's yet.
                 Err(ClientError::Rpc(s)) if no_answer(&s) || pd_not_ready(&s) => continue,
                 Err(e) => return Err(e),
             };
@@ -511,9 +465,8 @@ impl Client {
         })
     }
 
-    /// Deal with a lock that blocks a read of `key` (both stored keys). Finds the transaction's
-    /// fate from its primary key, and finishes or rolls back its write to `key`. Returns `false` if
-    /// the transaction is still running.
+    /// Finish or roll back an abandoned transaction's write to `key`, by asking its primary.
+    /// Returns `false` if the transaction is still running.
     async fn resolve_lock(&mut self, key: &[u8], lock: &kv::Locked) -> Result<bool> {
         let now_ts = self.begin().await?;
         let (primary, start_ts) = (lock.primary.clone(), lock.lock_ts);
@@ -538,8 +491,7 @@ impl Client {
         Ok(true)
     }
 
-    /// Finish the transaction `start_ts` on one region's `keys`: commit them at `commit_ts`, or roll
-    /// them back if it is 0. Keys it no longer locks are left alone.
+    /// Commit `keys` at `commit_ts`, or roll them back if it is 0.
     async fn resolve(&mut self, keys: Vec<Vec<u8>>, start_ts: u64, commit_ts: u64) -> Result<()> {
         let Some(route_key) = keys.first().cloned() else { return Ok(()) };
         let resolved = self
@@ -554,9 +506,8 @@ impl Client {
         }
     }
 
-    /// After a read was blocked by `error`, make it worth trying again: resolve an abandoned lock,
-    /// or give a running transaction a moment to finish. Fails with `error` once `tries` runs out,
-    /// or if it is not about a lock. `key` is used if the lock does not name its key.
+    /// Resolve an abandoned lock, or give a running transaction a moment to finish. Fails with
+    /// `error` once `tries` runs out, or if it is not about a lock.
     async fn unblock_read(&mut self, key: &[u8], error: kv::KeyError, tries: &mut u32) -> Result<()> {
         let Some(Kind::Locked(lock)) = &error.kind else { return Err(key_error(error)) };
         if *tries == MAX_LOCK_WAITS {
@@ -570,7 +521,6 @@ impl Client {
         Ok(())
     }
 
-    /// Allocate a transaction's `start_ts`.
     pub async fn begin(&mut self) -> Result<u64> {
         self.on_any_node(|mut kv| async move {
             kv.begin(kv::BeginRequest {}).await.map(|r| r.into_inner().start_ts)
@@ -578,9 +528,7 @@ impl Client {
         .await
     }
 
-    /// Prewrite one region's mutations, returning the first per-key error. `primary` is the whole
-    /// transaction's and may be in another region. `ttl` is an absolute expiry timestamp, not a
-    /// duration.
+    /// `primary` may be in another region. `ttl` is an absolute expiry timestamp.
     pub async fn prewrite(
         &mut self,
         start_ts: u64,
@@ -602,7 +550,6 @@ impl Client {
         }
     }
 
-    /// Commit a prewritten transaction and return its `commit_ts`. Routed on the primary key.
     pub async fn commit(
         &mut self,
         start_ts: u64,
@@ -622,13 +569,10 @@ impl Client {
         }
     }
 
-    /// Read the latest value. The server picks the `read_ts`.
     pub async fn get(&mut self, table: impl Into<String>, key: impl Into<Vec<u8>>) -> Result<Option<Vec<u8>>> {
         self.get_at(table, key, 0).await
     }
 
-    /// The id `table`'s keys are stored under. On a cache miss, refreshes once from the server,
-    /// then fails with [`ClientError::UnknownTable`].
     pub async fn table_id(&mut self, table: &str) -> Result<TableId> {
         if let Some(id) = self.tables.lock().unwrap().get(table).copied() {
             return Ok(id);
@@ -649,7 +593,6 @@ impl Client {
             .ok_or_else(|| ClientError::UnknownTable(table.to_string()))
     }
 
-    /// Build a put for [`transact`](Self::transact).
     pub async fn put_mutation(
         &mut self,
         table: &str,
@@ -664,7 +607,6 @@ impl Client {
         })
     }
 
-    /// Build a delete for [`transact`](Self::transact).
     pub async fn delete_mutation(
         &mut self,
         table: &str,
@@ -674,7 +616,7 @@ impl Client {
         Ok(Mutation { op: kv::Op::Delete as i32, key: stored_key(id, &key.into()), value: vec![] })
     }
 
-    /// Snapshot read at `read_ts`. 0 lets the server pick the current time.
+    /// 0 lets the server pick the current time.
     pub async fn get_at(
         &mut self,
         table: impl Into<String>,
@@ -700,7 +642,6 @@ impl Client {
         }
     }
 
-    /// Write one key in its own transaction and return the `commit_ts`.
     pub async fn put(
         &mut self,
         table: impl Into<String>,
@@ -723,7 +664,6 @@ impl Client {
         }
     }
 
-    /// Delete one key in its own transaction and return the `commit_ts`.
     pub async fn delete(&mut self, table: impl Into<String>, key: impl Into<Vec<u8>>) -> Result<u64> {
         let table = table.into();
         let bare_key = key.into();
@@ -741,15 +681,14 @@ impl Client {
         }
     }
 
-    /// Create a table and its region, with no restart. Any node can take the call. Returns `(table
-    /// id, region id, region start, region end)`.
+    /// Returns `(table id, region id, region start, region end)`.
     pub async fn create_table(
         &mut self,
         name: impl Into<String>,
         regime: kv::Regime,
     ) -> Result<(TableId, u64, Vec<u8>, Vec<u8>)> {
         let name = name.into();
-        // Safe to repeat: re-creating a table with the same regime returns the existing table.
+        // Safe to repeat: the same regime returns the existing table.
         let req = kv::CreateTableRequest { name: name.clone(), regime: regime as i32 };
         let resp = self
             .on_any_node(|mut kv| {
@@ -759,13 +698,11 @@ impl Client {
             .await?;
         let region =
             resp.region.ok_or_else(|| ClientError::Key("create_table: no region in response".into()))?;
-        // The caller will likely write next, so save it a `ListTables` round trip.
         self.tables.lock().unwrap().insert(name, resp.table_id);
         Ok((resp.table_id, region.id, region.start_key, region.end_key))
     }
 
-    /// Every table with its id and regime, sorted by name, including `default`. This is the
-    /// answering node's latest copy of PD's catalog.
+    /// From the answering node's copy of PD's catalog, sorted by name.
     pub async fn list_tables(&mut self) -> Result<Vec<(TableId, String, kv::Regime)>> {
         let resp = self
             .on_any_node(|mut kv| async move {
@@ -779,8 +716,8 @@ impl Client {
             .collect())
     }
 
-    /// Scan `[start_key, end_key)` within `table` (`""` is `default`). An empty `end_key` runs to
-    /// the end of the table, and `limit` 0 is unlimited. Keys come back without the table prefix.
+    /// Scan `[start_key, end_key)` within `table`. An empty `end_key` runs to the end of the table,
+    /// and `limit` 0 is unlimited.
     pub async fn scan(
         &mut self,
         table: impl Into<String>,
@@ -790,8 +727,7 @@ impl Client {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let table = table.into();
         let start_key = start_key.into();
-        // Route on the table-prefixed key. A bare empty key would route to the first region of the
-        // keyspace, whatever the table.
+        // A bare empty key would route to the first region of the keyspace, whatever the table.
         let route_key = stored_key(self.table_id(&table).await?, &start_key);
         let end_key = end_key.into();
         let req = kv::ScanRequest { start_key, end_key, limit, read_ts: 0, context: None, table };
@@ -810,14 +746,13 @@ impl Client {
         }
     }
 
-    /// Run a whole transaction over `mutations` and return its `commit_ts`. They may be in several
-    /// CP tables. The first is the primary: its commit decides the whole transaction.
+    /// Run a whole transaction, possibly across CP tables. The first mutation is the primary: its
+    /// commit decides the transaction.
     pub async fn transact(&mut self, mutations: Vec<Mutation>) -> Result<u64> {
         let Some(primary) = mutations.first().map(|m| m.key.clone()) else {
             return Err(ClientError::Key("empty transaction".to_string()));
         };
-        // Each region replicates only its own data, so it gets only its own part. A table is one
-        // region, and its id leads the key. The primary's part stays first.
+        // Each region gets only its own part; the primary's stays first.
         let mut parts: Vec<Vec<Mutation>> = Vec::new();
         for m in mutations {
             match parts.iter_mut().find(|p| table_of(&p[0].key) == table_of(&m.key)) {
@@ -832,7 +767,7 @@ impl Client {
         let ttl = start_ts.saturating_add(DEFAULT_LEASE);
         for (i, part) in parts.into_iter().enumerate() {
             if let Err(e) = self.prewrite(start_ts, primary.clone(), part, ttl).await {
-                // Free the keys now. If this fails, readers roll them back once the lease expires.
+                // If this fails, readers roll the keys back once the lease expires.
                 for locked in &keys[..=i] {
                     let _ = self.resolve(locked.clone(), start_ts, 0).await;
                 }
@@ -848,13 +783,11 @@ impl Client {
     }
 }
 
-/// The table id at the front of a stored key.
 fn table_of(stored_key: &[u8]) -> &[u8] {
     &stored_key[..stored_key.len().min(4)]
 }
 
-/// How long to wait for one request before giving up on its node. Well above a slow fsync (hundreds
-/// of ms) or an election (~600ms). Without it, a hung node would block callers forever.
+/// Well above a slow fsync or an election. Without it, a hung node would block callers forever.
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 

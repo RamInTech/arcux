@@ -1,25 +1,19 @@
 syntax = "proto3";
 
-// arcux Placement Driver wire contract. Field numbers are append-only; every message
-// reserves 50-99.
+// arcux Placement Driver wire contract. Field numbers are append-only.
 
 package pd;
 
 service PdService {
-  // Reserve a block of timestamps from the cluster's one oracle.
   rpc GetTimestamp(GetTimestampRequest) returns (GetTimestampResponse);
-  // The region covering a key, and the node serving it.
   rpc GetRegion(GetRegionRequest) returns (GetRegionResponse);
   // A node reports its liveness, address and regions; PD answers with its assignment.
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
-  // The cluster-wide catalog.
   rpc ListTables(ListTablesRequest) returns (ListTablesResponse);
-  // Declare a table cluster-wide. PD allocates its id and region, then pushes the new assignment to
-  // every affected node.
   rpc CreateTable(CreateTableRequest) returns (CreateTableResponse);
 }
 
-// How a range is served. A copy of kv.Regime, so this contract does not depend on the KV one.
+// A copy of kv.Regime, so this contract does not depend on the KV one.
 enum Regime {
   CP = 0;
   AP = 1;
@@ -32,14 +26,12 @@ message TableDecl {
   reserved 50 to 99;
 }
 
-// A node and the endpoint its peers reach it at.
 message NodeAddr {
   uint64 node_id = 1;
   string address = 2;
   reserved 50 to 99;
 }
 
-// A region as PD sees it.
 message Region {
   uint64 id = 1;
   bytes start_key = 2;  // empty => -inf
@@ -87,23 +79,18 @@ message HeartbeatRequest {
   repeated Region regions = 2;  // the regions this node owns
   string address = 3;
   repeated TableDecl tables = 4;  // always empty: PD owns the catalog
-  // Random id stamped on the data directory when it is first claimed. PD binds the first one it
-  // hears for a node id and refuses any other, so two directories cannot vote as the same node.
+  // Random id of the data directory. PD binds the first one it hears for a node id and refuses any
+  // other, so two directories cannot vote as the same node.
   string store_id = 5;
   reserved 50 to 99;
 }
 message HeartbeatResponse {
-  // The regions PD assigns to this node.
   repeated Region regions = 1;
-  // PD's catalog version for this assignment. Monotonic: a node ignores a version it has already
-  // applied, so a delayed response cannot take it back to older state.
+  // Monotonic: a node ignores a version it has already applied.
   uint64 catalog_version = 2;
-  // PD's catalog. Nodes use it to resolve a table name to the id its keys are stored under.
   repeated TableDecl tables = 3;
-  // Addresses for every node PD knows about, so a node can reach the voters it is grouped with.
   repeated NodeAddr nodes = 4;
-  // How many voters PD grows every region to (`arcux-pd --replicas N`). `desired` cannot show this,
-  // because it counts only nodes that exist. 0 means unknown (the single-process PD).
+  // How many voters PD grows every region to. 0 means unknown.
   uint32 replicas = 5;
   reserved 50 to 99;
 }
@@ -123,8 +110,7 @@ message CreateTableResponse {
 message ListTablesRequest {
   reserved 50 to 99;
 }
-// Never sent: only PD declares tables, so nodes cannot disagree. Kept because field numbers are
-// append-only.
+// Never sent. Kept because field numbers are append-only.
 message TableConflict {
   string name = 1;
   Regime regime = 2;      // what `node_id` reports

@@ -1,10 +1,7 @@
-//! Regions, the unit of range-sharding, and the registry that owns them. Also the table-id key
-//! encoding that defines region boundaries.
+//! Regions, their registry, and the table-id key encoding that defines their boundaries.
 //!
-//! A region owns a half-open key range `[start, end)` and has a stable `id` and an `epoch`. The
-//! epoch grows whenever the range changes, which makes stale routing detectable: a client stamps
-//! its cached `(id, epoch)` on each request, and the holder rejects an old epoch with
-//! `RegionStale` so the client re-routes.
+//! A region owns the key range `[start, end)`. Its epoch grows whenever the range changes, so a
+//! holder can reject a client's stale route with `RegionStale`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -18,17 +15,15 @@ const REGIONS_FILE: &str = "regions";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Region {
     pub id: u64,
-    /// Inclusive lower bound. Empty means the start of the keyspace.
+    /// Inclusive. Empty means the start of the keyspace.
     pub start: Vec<u8>,
-    /// Exclusive upper bound. Empty means the end of the keyspace.
+    /// Exclusive. Empty means the end of the keyspace.
     pub end: Vec<u8>,
-    /// Bumped on every range change.
     pub epoch: u64,
 }
 
 impl Region {
     pub fn contains(&self, key: &[u8]) -> bool {
-        // An empty `start` needs no special case: every key is `>=` the empty slice.
         key >= self.start.as_slice() && (self.end.is_empty() || key < self.end.as_slice())
     }
 }
@@ -39,15 +34,13 @@ struct State {
     next_id: u64,
 }
 
-/// A set of regions that can be split: a data node's persistent table, or PD's in-memory one.
 pub struct RegionRegistry {
     state: Mutex<State>,
-    /// Where the table is persisted. `None` means in-memory only.
+    /// `None` means in-memory only.
     path: Option<PathBuf>,
 }
 
 impl RegionRegistry {
-    /// An in-memory registry with one region covering the whole keyspace.
     pub fn in_memory() -> RegionRegistry {
         RegionRegistry {
             state: Mutex::new(State { regions: vec![whole_keyspace(1)], next_id: 2 }),
@@ -55,21 +48,16 @@ impl RegionRegistry {
         }
     }
 
-    /// An in-memory registry with no regions.
     pub fn empty() -> RegionRegistry {
         RegionRegistry { state: Mutex::new(State { regions: Vec::new(), next_id: 1 }), path: None }
     }
 
-    /// Open a persistent registry under `dir`. On first start it holds one whole-keyspace region.
     pub fn open(dir: impl AsRef<Path>) -> std::io::Result<RegionRegistry> {
         Self::open_inner(dir, true, 2)
     }
 
-    /// Like [`open`](Self::open), but a fresh node starts with no regions. Used with a PD, which
-    /// assigns the regions a node [`adopt`](Self::adopt)s, so no two nodes each claim the whole
-    /// keyspace.
-    ///
-    /// `node_id` namespaces the ids minted by [`split`](Self::split) (see [`region_id`]).
+    /// Like [`open`](Self::open), but a fresh node starts with no regions and adopts them from PD,
+    /// so no two nodes each claim the whole keyspace.
     pub fn open_empty(dir: impl AsRef<Path>, node_id: u64) -> std::io::Result<RegionRegistry> {
         Self::open_inner(dir, false, region_id(node_id, 1))
     }
@@ -107,9 +95,7 @@ impl RegionRegistry {
         self.state.lock().expect("registry poisoned").regions.clone()
     }
 
-    /// Split the region containing `split_key` at that key and return `(left, right)`. The left
-    /// half keeps the id, the right half gets a fresh one, and both get a new epoch. Errors if
-    /// `split_key` is not strictly inside a region.
+    /// The left half keeps the id, the right half gets a fresh one, and both get a new epoch.
     pub fn split(&self, split_key: &[u8]) -> std::io::Result<(Region, Region)> {
         let result = {
             let mut g = self.state.lock().expect("registry poisoned");
@@ -144,8 +130,7 @@ impl RegionRegistry {
         Ok(result)
     }
 
-    /// Replace all regions, in memory only. Advances `next_id` past every id seen, so a later
-    /// local split cannot collide.
+    /// In memory only. Advances `next_id` past every id seen, so a later split cannot collide.
     pub fn replace(&self, mut regions: Vec<Region>) {
         regions.sort_by(|a, b| a.start.cmp(&b.start));
         let mut g = self.state.lock().expect("registry poisoned");
@@ -153,20 +138,17 @@ impl RegionRegistry {
         g.regions = regions;
     }
 
-    /// Adopt PD's region assignment and persist it: a persisting [`replace`](Self::replace).
     pub fn adopt(&self, regions: Vec<Region>) -> std::io::Result<()> {
         self.replace(regions);
         self.persist()
     }
 
-    /// Append the region table to `out` for PD's Raft snapshot, in the on-disk encoding.
     pub(crate) fn encode_into(&self, out: &mut Vec<u8>) {
         let g = self.state.lock().expect("registry poisoned");
         out.extend_from_slice(&encode_state(&g));
     }
 
-    /// Replace the region table from a snapshot image. `false` on a malformed one, which leaves
-    /// the current table untouched.
+    /// `false` on a malformed image, which leaves the table untouched.
     pub(crate) fn decode_from(&self, bytes: &[u8]) -> bool {
         match decode_state(bytes) {
             Some(state) => {
@@ -184,32 +166,25 @@ impl RegionRegistry {
     }
 }
 
-/// Compose a region id: node id in the high 32 bits, node-local counter in the low 32. Ids
-/// minted on different nodes can then never collide. Only PD mints them today, as node 0.
+/// Node id in the high 32 bits, local counter in the low 32, so ids never collide across nodes.
 pub fn region_id(node_id: u64, local: u64) -> u64 {
     (node_id << 32) | (local & 0xFFFF_FFFF)
 }
 
-/// A table's PD-allocated id. It prefixes every one of the table's keys.
 pub type TableId = u32;
 
-/// The built-in table that an omitted table name resolves to. Its id is fixed, so it exists on
-/// every node from the start, even without a PD.
+/// The table an omitted name resolves to. Its id is fixed, so it exists even without a PD.
 pub const DEFAULT_TABLE_ID: TableId = 0;
-/// The reserved name of [`DEFAULT_TABLE_ID`]. It cannot be declared.
 pub const DEFAULT_TABLE_NAME: &str = "default";
 
 const TABLE_PREFIX_LEN: usize = 4;
 
-/// The key prefix of table `id`: big-endian, so byte order matches numeric order.
-///
-/// These helpers live here because both the server (key rewriting) and PD (carving tables) depend
-/// on the same region boundaries.
+/// Big-endian, so byte order matches numeric order.
 pub fn table_prefix(id: TableId) -> [u8; TABLE_PREFIX_LEN] {
     id.to_be_bytes()
 }
 
-/// The stored form of a key: `be32(id) ++ user_key`.
+/// `be32(id) ++ user_key`.
 pub fn table_key(id: TableId, user_key: &[u8]) -> Vec<u8> {
     let mut k = Vec::with_capacity(TABLE_PREFIX_LEN + user_key.len());
     k.extend_from_slice(&table_prefix(id));
@@ -217,8 +192,7 @@ pub fn table_key(id: TableId, user_key: &[u8]) -> Vec<u8> {
     k
 }
 
-/// Table `id`'s half-open key range, `[be32(id), be32(id + 1))`. The last possible table has an
-/// empty end, meaning the end of the keyspace.
+/// `[be32(id), be32(id + 1))`. The last possible table has an empty end.
 pub fn table_range(id: TableId) -> (Vec<u8>, Vec<u8>) {
     let start = table_prefix(id).to_vec();
     let end = match id.checked_add(1) {
@@ -228,10 +202,7 @@ pub fn table_range(id: TableId) -> (Vec<u8>, Vec<u8>) {
     (start, end)
 }
 
-/// The table that a stored key, or a region's start key, belongs to.
-///
-/// A key shorter than the prefix maps to [`DEFAULT_TABLE_ID`]. The default region starts at `""` so
-/// that an empty key still routes, while the default table's data starts at `be32(0)`.
+/// A key shorter than the prefix maps to [`DEFAULT_TABLE_ID`], whose region starts at `""`.
 pub fn table_id_of(stored: &[u8]) -> TableId {
     if stored.len() < TABLE_PREFIX_LEN {
         return DEFAULT_TABLE_ID;
@@ -241,7 +212,6 @@ pub fn table_id_of(stored: &[u8]) -> TableId {
     TableId::from_be_bytes(buf)
 }
 
-/// A stored key without its table prefix: the key as the client knows it.
 pub fn strip_table_prefix(stored: &[u8]) -> &[u8] {
     stored.get(TABLE_PREFIX_LEN..).unwrap_or(&[])
 }
@@ -323,9 +293,7 @@ mod tests {
     fn split_rejects_boundary_and_outside_keys() {
         let reg = RegionRegistry::in_memory();
         reg.split(b"m").unwrap();
-        // Splitting at an existing region start is rejected.
         assert!(reg.split(b"m").is_err());
-        // The empty key equals the first region's start, so it cannot split.
         assert!(reg.split(b"").is_err());
     }
 
@@ -334,7 +302,6 @@ mod tests {
         let (start, end) = table_range(1);
         assert_eq!(start, vec![0, 0, 0, 1]);
         assert_eq!(end, vec![0, 0, 0, 2]);
-        // Table i ends exactly where i+1 begins, so no gap can exist.
         assert_eq!(table_range(1).1, table_range(2).0);
         assert_eq!(table_range(DEFAULT_TABLE_ID).0, vec![0, 0, 0, 0]);
     }
@@ -356,7 +323,6 @@ mod tests {
 
     #[test]
     fn a_key_shorter_than_the_prefix_belongs_to_the_default_table() {
-        // The default region starts at "", so an empty key must resolve and not panic.
         assert_eq!(table_id_of(b""), DEFAULT_TABLE_ID);
         assert_eq!(table_id_of(b"\0\0\0"), DEFAULT_TABLE_ID);
         assert_eq!(strip_table_prefix(b"\0\0"), b"");
@@ -401,7 +367,7 @@ mod tests {
         let reg = RegionRegistry::open(dir.path()).unwrap();
         let regions = reg.list();
         assert_eq!(regions.len(), 3);
-        // The epoch must survive a reload, or a restarted node could accept a stale client's epoch.
+        // Or a restarted node could accept a stale client's epoch.
         assert_eq!(reg.route(b"a").unwrap().epoch, 2);
         assert_eq!(reg.route(b"z").unwrap().end, b"");
     }

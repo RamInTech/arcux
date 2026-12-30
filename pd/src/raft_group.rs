@@ -1,10 +1,6 @@
-//! `PdGroup` drives PD's single [`PdReplica`] over the real `tonic` transport.
-//!
-//! It has the same actor shape as the data node's `server/src/raft_group.rs`. A dedicated thread
-//! owns the synchronous replica and takes every command from one channel. A ticker task drives the
-//! logical clock. A sender task ships messages to peers and feeds their replies back.
-//!
-//! Routing reads bypass the actor and use the shared [`PdFsm`] directly.
+//! Runs PD's [`PdReplica`] over gRPC. One thread owns the replica and takes every command from one
+//! channel, a ticker drives its clock, and a sender ships messages to peers. Routing reads skip the
+//! thread and use the shared [`PdFsm`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
@@ -21,18 +17,14 @@ use crate::cluster::Heard;
 use crate::region::{table_prefix, TableId};
 use crate::{PdCmd, PdFsm, PdReplica, Regime, ReplicaSet};
 
-/// Logical tick period. The election timeout is 10 to 20 ticks (see [`arcux_raft::Config`]), so
-/// followers campaign 0.5 to 1 s after a leader goes silent.
+/// The election timeout is 10 to 20 ticks, so followers campaign 0.5 to 1 s after a leader goes
+/// silent.
 pub const TICK: Duration = Duration::from_millis(50);
 
-/// Commands serialized to the actor thread that owns the replica.
 enum Cmd {
     Tick,
-    /// A peer's response, fed back by the sender.
     Step(Message),
-    /// An inbound RPC: step it, then return the replica's reply message.
     StepReply(Message, tokio::sync::oneshot::Sender<Option<Message>>),
-    /// See [`PdGroup::heartbeat`].
     Heartbeat {
         node_id: u64,
         address: String,
@@ -41,53 +33,40 @@ enum Cmd {
         store_id: String,
         reply: tokio::sync::oneshot::Sender<Option<(Vec<ReplicaSet>, u64)>>,
     },
-    /// See [`PdGroup::alloc_ts`].
     AllocTs { count: u64, reply: tokio::sync::oneshot::Sender<Option<(u64, u64)>> },
-    /// See [`PdGroup::declare_table`].
     DeclareTable {
         name: String,
         regime: Regime,
         reply: tokio::sync::oneshot::Sender<Option<(TableId, ReplicaSet, u64)>>,
     },
-    /// See [`PdGroup::mark`].
     Mark(Heard),
     Stop,
 }
 
-/// A parked heartbeat: the node whose assignment to return, and where to send it on commit.
 type PendingHeartbeat = (u64, tokio::sync::oneshot::Sender<Option<(Vec<ReplicaSet>, u64)>>);
-/// A parked allocation: the count requested, and where to send `(first, count)` on commit.
 type PendingAllocTs = (u64, tokio::sync::oneshot::Sender<Option<(u64, u64)>>);
-/// A parked declaration: the table's name and where to send the result. It holds the name because
-/// the id, and so the key range, is only allocated when the entry applies.
+/// Holds the name because the table's id is only allocated when the entry applies.
 type PendingDeclare = (String, tokio::sync::oneshot::Sender<Option<(TableId, ReplicaSet, u64)>>);
 
-/// Leadership, readable without messaging the actor.
 struct Observable {
     is_leader: bool,
     leader_id: Option<u64>,
 }
 
-/// A handle to the running PD Raft group. Cheap to clone.
 #[derive(Clone)]
 pub struct PdGroup {
     self_id: u64,
     cmd_tx: smpsc::Sender<Cmd>,
     fsm: Arc<PdFsm>,
     obs: Arc<Mutex<Observable>>,
-    /// Serving address of every voter, including self. Used for the leader-redirect hint.
     addrs: HashMap<u64, String>,
 }
 
-/// Configuration to [`start`] a PD group.
 pub struct PdGroupOptions {
     pub id: u64,
-    /// All voting members, including `id`.
     pub voters: Vec<u64>,
-    /// Every voter's serving address, including this node's own.
     pub addrs: HashMap<u64, String>,
-    /// This replica's durable Raft log. The caller opens it, so a failure surfaces at startup and
-    /// not inside the actor.
+    /// Opened by the caller, so a failure surfaces at startup.
     pub storage: WalStorage,
 }
 
@@ -100,20 +79,17 @@ impl PdGroup {
         self.obs.lock().unwrap().leader_id
     }
 
-    /// The current leader's PD address, if known.
     pub fn leader_addr(&self) -> Option<String> {
         self.leader_id().and_then(|id| self.addrs.get(&id).cloned())
     }
 
-    /// The shared state machine, for reads that skip the actor.
     pub fn fsm(&self) -> &Arc<PdFsm> {
         &self.fsm
     }
 
-    /// Record a data node's heartbeat through Raft. Once committed, returns its assignment and the
-    /// catalog version of that same moment: a node paired with a newer version would skip the change.
-    /// `None` if this node is not the leader or lost leadership first, in which case the entry may
-    /// still commit.
+    /// Record a heartbeat through Raft, then return the node's assignment and the catalog version
+    /// of that same moment: a node paired with a newer version would skip the change. `None` if
+    /// this node is not the leader; the entry may still commit.
     pub async fn heartbeat(
         &self,
         node_id: u64,
@@ -130,15 +106,13 @@ impl PdGroup {
         rx.await.ok().flatten()
     }
 
-    /// Lower a node's health through Raft, without waiting. The failure detector repeats a mark that
-    /// is lost.
+    /// Does not wait: the failure detector repeats a mark that is lost.
     pub fn mark(&self, heard: Heard) {
         let _ = self.cmd_tx.send(Cmd::Mark(heard));
     }
 
-    /// Declare a table through Raft. Returns its id, its region and the resulting catalog version.
-    /// `None` if this node is not the leader or lost leadership first, in which case the entry may
-    /// still commit; re-declaring the same name is safe.
+    /// Returns the table's id, its region and the new catalog version. `None` if this node is not
+    /// the leader; the entry may still commit, and declaring the same name again is safe.
     pub async fn declare_table(
         &self,
         name: String,
@@ -151,8 +125,7 @@ impl PdGroup {
         rx.await.ok().flatten()
     }
 
-    /// Allocate timestamps `[first, first + count)`, returned as `(first, count)`. `None` if this
-    /// node cannot serve them, normally because it is not the leader.
+    /// Returns `(first, count)`, or `None` if this node is not the leader.
     pub async fn alloc_ts(&self, count: u64) -> Option<(u64, u64)> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self.cmd_tx.send(Cmd::AllocTs { count: count.max(1), reply: tx }).is_err() {
@@ -185,7 +158,6 @@ impl PdGroup {
         raft_wire::install_snapshot_response(self.step_reply(msg).await.as_ref())
     }
 
-    /// Serve an inbound `TimeoutNow` (leadership transfer): the node campaigns immediately.
     pub async fn handle_timeout_now(&self, req: raft::TimeoutNowRequest) {
         let msg = raft_wire::timeout_now_request_to_msg(&req, self.self_id);
         let _ = self.step_reply(msg).await;
@@ -199,13 +171,11 @@ impl PdGroup {
         rx.await.ok().flatten()
     }
 
-    /// Stop the actor, which also ends the ticker and sender.
     pub fn shutdown(&self) {
         let _ = self.cmd_tx.send(Cmd::Stop);
     }
 }
 
-/// Start the actor thread, ticker and sender. Must be called within a tokio runtime.
 pub fn start(opts: PdGroupOptions) -> PdGroup {
     let (cmd_tx, cmd_rx) = smpsc::channel::<Cmd>();
     let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
@@ -228,7 +198,6 @@ pub fn start(opts: PdGroupOptions) -> PdGroup {
         .spawn(move || run_actor(replica, self_id, cmd_rx, out_tx, obs_actor, queued))
         .expect("spawn pd raft actor thread");
 
-    // Ticker. Stops when the actor is gone.
     let tick_tx = cmd_tx.clone();
     tokio::spawn(raft_wire::run_ticker(TICK, tick_queued, move || tick_tx.send(Cmd::Tick).is_ok()));
 
@@ -240,8 +209,6 @@ pub fn start(opts: PdGroupOptions) -> PdGroup {
     PdGroup { self_id, cmd_tx, fsm, obs, addrs: opts.addrs }
 }
 
-/// The actor loop: process one command, drain its effects, resolve proposals that just committed,
-/// and publish the observable state.
 fn run_actor(
     mut replica: PdReplica<WalStorage>,
     self_id: u64,
@@ -254,7 +221,7 @@ fn run_actor(
     let mut pending_hb: BTreeMap<u64, PendingHeartbeat> = BTreeMap::new();
     let mut pending_decl: BTreeMap<u64, PendingDeclare> = BTreeMap::new();
     let mut pending_ts: BTreeMap<u64, PendingAllocTs> = BTreeMap::new();
-    // Allocations waiting for a majority to confirm this node still leads, by confirmation number.
+    // Allocations waiting for a majority to confirm this node still leads.
     let mut unconfirmed_ts: BTreeMap<u64, PendingAllocTs> = BTreeMap::new();
     let mut next_confirmation = 0u64;
     let (mut last_leader, mut last_term) = (replica.leader_id(), replica.current_term());
@@ -348,7 +315,6 @@ fn run_actor(
             ready.committed.extend(more.committed);
         }
 
-        // The one direct reply goes back to the waiting RPC, everything else to the sender.
         for m in ready.messages {
             if let Some((from, _)) = &reply {
                 if m.to == *from && is_response(&m.body) {
@@ -369,8 +335,7 @@ fn run_actor(
                 let _ = tx.send(Some((fsm.assignment_for(node_id), fsm.catalog_version())));
             }
             if let Some((name, tx)) = pending_decl.remove(&index) {
-                // The entry has applied, so the name has an id: find the region it owns. If an
-                // identical name was declared first, this resolves to that existing table.
+                // If the same name was declared first, this resolves to that existing table.
                 let fsm = replica.fsm();
                 let resolved = fsm.table_id(&name).and_then(|id| {
                     let start = table_prefix(id).to_vec();
@@ -382,12 +347,11 @@ fn run_actor(
                 let _ = tx.send(resolved);
             }
             if let Some((count, tx)) = pending_ts.remove(&index) {
-                // `None` if allocations parked ahead of this one used up the window.
+                // `None` if earlier allocations used up the window.
                 let _ = tx.send(replica.hand_out(count).map(|first| (first, count)));
             }
         }
 
-        // Leadership lost: fail every parked proposal.
         if !replica.is_leader() {
             for (_, (_, tx)) in std::mem::take(&mut pending_hb) {
                 let _ = tx.send(None);
@@ -417,8 +381,7 @@ fn run_actor(
     }
 }
 
-/// A leader that is still catching up reports that there is no leader yet, so callers wait and try
-/// again.
+/// A leader that is still catching up reports no leader, so callers try again.
 fn observe(replica: &PdReplica<WalStorage>) -> Observable {
     let is_leader = replica.is_ready_leader();
     let catching_up = replica.is_leader() && !is_leader;

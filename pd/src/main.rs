@@ -1,23 +1,21 @@
-//! arcux-pd: the Placement Driver server (timestamps, catalog and region router).
+//! arcux-pd: the Placement Driver server.
 //!
-//! One node (the default, a replicated group of one):
-//!   arcux-pd [--data <dir>] [--listen <addr:port>]
+//! One node:
+//!     arcux-pd [--data <dir>] [--listen <addr:port>]
 //!
-//! Three-node group on localhost, one command per terminal, where node i listens on 2379+i-1:
-//!   arcux-pd -n 1 --cluster 3
-//!   arcux-pd -n 2 --cluster 3
-//!   arcux-pd -n 3 --cluster 3
+//! Three nodes on localhost, one command per terminal:
+//!     arcux-pd -n <1|2|3> --cluster 3
 //!
-//! Three-node group on real hosts:
-//!   arcux-pd -n 1 --listen 10.0.0.1:2379 --peer 2=10.0.0.2:2379 --peer 3=10.0.0.3:2379
+//! Three nodes on real hosts:
+//!     arcux-pd -n 1 --listen 10.0.0.1:2379 --peer 2=10.0.0.2:2379 --peer 3=10.0.0.3:2379
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
-/// Base port for `--cluster`: node `i` listens on `PD_BASE_PORT + i - 1`.
+/// For `--cluster`: node `i` listens on `PD_BASE_PORT + i - 1`.
 const PD_BASE_PORT: u16 = 2379;
 
-/// Prints errors with `Display`. Returning them from `main` would print their `Debug` form.
+/// Prints errors with `Display`; returning them from `main` would print their `Debug` form.
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     match run().await {
@@ -75,20 +73,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
-    // A bare TSO and router for tests that want a PD with no log. It has no region table, so
-    // `create_table` is refused.
+    // For tests that want a PD with no log. It has no region table, so `create_table` is refused.
     let id = node_id.unwrap_or(1);
     let (addrs, bind) = topology(id, cluster, listen, peers)?;
-    // Per-node by default, so replicas on one host do not share a log.
     let data_dir = data_dir.unwrap_or_else(|| format!("./arcux-pd-n{id}"));
     arcux_pd::format::check_or_init(&data_dir, "PD data")?;
-    // A PD replica's Raft log and votes belong to its id, just as a data node's do.
     arcux_pd::format::claim_identity(&data_dir, "pd", id)?;
     arcux_pd::raft_server::serve(id, addrs, bind, &data_dir, replicas, detector).await
 }
 
-/// Build the `id -> PD address` topology and this node's bind address, from `--cluster N`
-/// (localhost) or from `--peer`s plus `--listen`.
 fn topology(
     id: u64,
     cluster: Option<u64>,
@@ -109,8 +102,7 @@ fn topology(
         let port = PD_BASE_PORT + (id as u16) - 1;
         bind = format!("127.0.0.1:{port}").parse()?;
     } else {
-        // A group of one can default its address. With peers, `--listen` is required because it is
-        // the address they dial, and localhost would be a wrong guess.
+        // With peers, `--listen` is required because it is the address they dial.
         let listen = match listen {
             Some(l) => l,
             None if peers.is_empty() => format!("127.0.0.1:{PD_BASE_PORT}"),
@@ -125,7 +117,6 @@ fn topology(
     Ok((addrs, bind))
 }
 
-/// Prepend `http://` to a bare `host:port`; tonic's `Channel` needs a scheme.
 fn as_uri(addr: &str) -> String {
     if addr.starts_with("http://") || addr.starts_with("https://") {
         addr.to_string()

@@ -1,13 +1,10 @@
-//! arcux-server: opens the storage engine and serves the gRPC API.
+//! arcux-server: the data node.
 //!
 //! Usage:
-//!   arcux-server --pd <addr:port>[,<addr:port>...] [--data <dir>] [--listen <addr:port>]
-//!                [--node-id <n>] [--address <uri>] [--verbose]
+//!     arcux-server --pd <addr:port>[,<addr:port>...] [--data <dir>] [--listen <addr:port>]
+//!                  [--node-id <n>] [--address <uri>] [--verbose]
 //!
-//! PD is required. It holds the catalog and tells this node which regions to host and where its
-//! peers are, so a node is configured only with its own identity and PD's address.
-//!
-//! Defaults: --data ./arcux-data, --listen 127.0.0.1:50051, --node-id 1.
+//! PD is required: it tells the node which regions to host and where its peers are.
 
 use std::net::SocketAddr;
 
@@ -41,7 +38,6 @@ tables are declared from the client, not here:
   arcux> create table ledger cp
   arcux> create table events ap";
 
-/// Add `http://` to a bare `addr:port`; an explicit scheme is kept.
 fn as_uri(s: &str) -> String {
     if s.contains("://") {
         s.to_string()
@@ -50,7 +46,7 @@ fn as_uri(s: &str) -> String {
     }
 }
 
-/// Prints a failure as plain text. Returning the error from `main` would print its `Debug` form.
+/// Prints a failure as plain text; returning it from `main` would print its `Debug` form.
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     match run().await {
@@ -96,7 +92,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let addr: SocketAddr = listen.parse()?;
     let opts = Options::new(data_dir.unwrap_or_else(|| "./arcux-data".to_string()));
 
-    // Without PD a node cannot learn its regions, and nodes could give one table different ids.
+    // Without PD, nodes could give one table different ids.
     let Some(pd_endpoint) = pd else {
         return Err("--pd is required: PD holds the catalog and assigns this node its regions. \
                     Start one with `arcux-pd`, then pass --pd <addr:port>"

@@ -8,17 +8,12 @@ use tonic::Status;
 use crate::hlc::Hlc;
 use crate::pd_link;
 
-/// Source of `start_ts`, `commit_ts` and read timestamps. `now` may block, so call it only on a
-/// blocking thread.
-///
-/// It returns an error when PD is unreachable. A timestamp from anywhere else could repeat one that
-/// PD already issued.
+/// `now` may block, so call it only on a blocking thread. It fails when PD is unreachable, because
+/// a timestamp from anywhere else could repeat one PD already issued.
 pub trait TimestampSource: Send + Sync {
     fn now(&self) -> Result<u64, TsoUnavailable>;
 }
 
-/// PD's oracle is unreachable, so no timestamp could be allocated. CP transactions stop; AP writes
-/// use the HLC and continue.
 #[derive(Debug)]
 pub struct TsoUnavailable(pub String);
 
@@ -36,8 +31,7 @@ impl From<TsoUnavailable> for Status {
     }
 }
 
-/// An in-process monotonic oracle, for a node with no PD. Its timestamps have the same layout as
-/// PD's.
+/// For a node with no PD. Same timestamp layout as PD's.
 pub struct LocalClock(Hlc);
 
 impl LocalClock {
@@ -58,19 +52,16 @@ impl TimestampSource for LocalClock {
     }
 }
 
-/// The cluster TSO, reached through PD. Calls waiting at the same moment share one
-/// `pd.GetTimestamp`, but every timestamp is issued after the call that asks for it.
+/// PD's oracle. Calls waiting at the same moment share one request.
 ///
-/// Never cache timestamps. Once another node takes a newer one, a write using a cached timestamp
-/// would land beneath committed versions, and a read would miss them.
+/// Never cache timestamps: once another node takes a newer one, a write using a cached one would
+/// land beneath committed versions, and a read would miss them.
 pub(crate) struct PdClock {
     pd: Arc<pd_link::PdLink>,
-    /// Lets the synchronous `now()` start an async request.
     handle: tokio::runtime::Handle,
     queue: Arc<std::sync::Mutex<TsQueue>>,
 }
 
-/// The calls waiting for a timestamp.
 #[derive(Default)]
 struct TsQueue {
     waiting: Vec<std::sync::mpsc::Sender<Result<u64, TsoUnavailable>>>,
@@ -83,9 +74,8 @@ impl PdClock {
         PdClock { pd, handle: tokio::runtime::Handle::current(), queue: Arc::default() }
     }
 
-    /// Answer waiting calls, one PD request per batch, until none are left. A call that arrives
-    /// while a request is out waits for the next one, because PD may already have issued this
-    /// one's.
+    /// A call that arrives while a request is out waits for the next one, because PD may already
+    /// have issued this one's.
     async fn drain(pd: Arc<pd_link::PdLink>, queue: Arc<std::sync::Mutex<TsQueue>>) {
         loop {
             let batch = {
@@ -110,7 +100,6 @@ impl PdClock {
 }
 
 impl TimestampSource for PdClock {
-    /// Fails if PD's leader cannot be reached. It never falls back to a local clock.
     fn now(&self) -> Result<u64, TsoUnavailable> {
         let (tx, rx) = std::sync::mpsc::channel();
         let start_draining = {

@@ -1,14 +1,10 @@
-//! Raft persistent state, behind a trait.
-//!
-//! Raft is safe only if state is durable before the node acts on it: the vote before replying to
-//! `RequestVote`, entries before replying to `AppendEntries`. The core makes these calls in the
-//! right order; a real implementation must `fsync` inside them.
+//! Raft's persistent state. A real implementation must `fsync` inside these calls: Raft is safe
+//! only if state is durable before the node acts on it.
 
 use crate::message::{Entry, HardState};
 
-/// The state machine's committed state through `last_included_index`, with the membership as of
-/// that index (`conf_state` holds the voters). `data` is opaque to the core. The log keeps only
-/// entries above the snapshot.
+/// Committed state through `last_included_index`, with the membership (`conf_state` holds the
+/// voters) as of that index.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub last_included_index: u64,
@@ -18,55 +14,40 @@ pub struct Snapshot {
     pub data: Vec<u8>,
 }
 
-/// Durable Raft state. The log is contiguous from [`first_index`](Storage::first_index), and
-/// indices are absolute: compaction does not renumber entries.
+/// Indices are absolute: compaction does not renumber entries.
 pub trait Storage {
-    /// The last persisted `HardState`; term 0 and no vote for a fresh node.
     fn hard_state(&self) -> HardState;
-    /// Record term and vote. Must be durable before returning.
     fn save_hard_state(&mut self, hs: HardState);
 
-    /// Index of the last log entry, or the snapshot index (`0` if neither exists).
     fn last_index(&self) -> u64;
-    /// Term of the entry at `index`. Index 0 returns `Some(0)`, and the snapshot boundary returns
-    /// the snapshot's term. `None` if the index is compacted away or past the end.
+    /// Index 0 returns `Some(0)`, and the snapshot boundary returns the snapshot's term.
     fn term(&self, index: u64) -> Option<u64>;
-    /// Entries in the inclusive range `[low, high]`, clamped to what the log still holds.
     fn entries(&self, low: u64, high: u64) -> Vec<Entry>;
 
-    /// Append contiguous entries, starting at `last_index() + 1`. They need not be durable until
-    /// [`sync`](Storage::sync) returns.
+    /// Entries need not be durable until [`sync`](Storage::sync) returns.
     fn append_unsynced(&mut self, entries: &[Entry]);
-    /// Make every appended entry durable before returning.
     fn sync(&mut self);
-    /// Append entries that are durable on return.
     fn append(&mut self, entries: &[Entry]) {
         self.append_unsynced(entries);
         self.sync();
     }
-    /// Delete every entry with `index >= from`, to resolve a log conflict.
+    /// Delete every entry with `index >= from`.
     fn truncate_suffix(&mut self, from: u64);
 
-    // --- snapshots / log compaction ---
-
-    /// The stored snapshot, or `None` if never compacted.
     fn snapshot(&self) -> Option<Snapshot>;
-    /// The first index the log can hold: snapshot index + 1, or 1.
     fn first_index(&self) -> u64;
-    /// Store a snapshot of state the caller has already applied through `index`, with the
-    /// membership as of that index, and discard entries at or below it. Must be durable before
-    /// returning.
+    /// Store a snapshot of state already applied through `index`, and discard the log up to it.
+    /// Must be durable before returning.
     fn compact(&mut self, index: u64, term: u64, conf_state: Vec<u64>, learners: Vec<u64>, data: Vec<u8>);
-    /// Adopt a snapshot received from the leader and drop the whole log. Must be durable before
-    /// returning.
+    /// Adopt the leader's snapshot and drop the whole log. Must be durable before returning.
     fn apply_snapshot(&mut self, snap: Snapshot);
 }
 
-/// In-memory [`Storage`] for tests. Cloning it and building a new node simulates a restart.
+/// For tests. Cloning it and building a new node simulates a restart.
 #[derive(Clone, Debug, Default)]
 pub struct MemStorage {
     hard: HardState,
-    /// Entries strictly above `base()`; `log[i]` has absolute index `base() + i + 1`.
+    /// `log[i]` has absolute index `base() + i + 1`.
     log: Vec<Entry>,
     snap: Option<Snapshot>,
 }
@@ -76,7 +57,6 @@ impl MemStorage {
         Self::default()
     }
 
-    /// The snapshot's `last_included_index`, or 0 if never compacted.
     fn base(&self) -> u64 {
         self.snap.as_ref().map(|s| s.last_included_index).unwrap_or(0)
     }

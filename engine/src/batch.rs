@@ -1,8 +1,4 @@
-//! [`WriteBatch`]: an atomic group of mutations across column families.
-//!
-//! A batch is one WAL record and is applied to the memtable all-or-nothing. Percolator relies on
-//! this: writing the primary's Write record and dropping its lock is one batch, so a crash cannot
-//! leave a commit half-applied.
+//! [`WriteBatch`]: a group of mutations applied all-or-nothing, as one WAL record.
 
 use crate::encoding::{get_length_prefixed, put_length_prefixed};
 use crate::keys::{lower_bound, Cf};
@@ -52,7 +48,6 @@ impl WriteBatch {
         self.ops.push(WriteOp::Delete { cf, key: key.into() });
     }
 
-    /// Drop the ops whose user key is outside `[start, end)`; an empty `end` is unbounded.
     pub fn retain_range(&mut self, start: &[u8], end: &[u8]) {
         let bounds = Cf::ALL.map(|cf| (lower_bound(cf, start), lower_bound(cf, end)));
         self.ops.retain(|op| {
@@ -67,7 +62,6 @@ impl WriteBatch {
     pub fn len(&self) -> usize {
         self.ops.len()
     }
-    /// Rough in-memory size in bytes.
     pub fn approx_size(&self) -> usize {
         self.ops.iter().map(WriteOp::approx_size).sum()
     }
@@ -95,7 +89,6 @@ impl WriteBatch {
         buf
     }
 
-    /// Inverse of [`WriteBatch::encode`]. `None` on malformed input.
     pub fn decode(buf: &[u8]) -> Option<WriteBatch> {
         if buf.len() < 4 {
             return None;

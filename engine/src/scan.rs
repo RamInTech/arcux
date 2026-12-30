@@ -1,9 +1,4 @@
-//! Range iteration over all LSM levels, and MVCC range scans on top of it.
-//!
-//! [`MergeIter`] walks one column family in storage-key order by repeating
-//! [`Engine::seek_cf_raw`](crate::db::Engine::seek_cf_raw), so the newest level wins on equal keys.
-//! [`Engine::scan`] walks the Write CF and resolves each distinct user key at a snapshot.
-//! [`Engine::dump_range`] and [`Engine::replace_range`] copy a range between engines as stored.
+//! Range iteration over all LSM levels, and MVCC scans on top of it.
 
 use std::collections::BTreeMap;
 
@@ -12,11 +7,9 @@ use crate::db::Engine;
 use crate::error::{Error, Result};
 use crate::keys::{decode_data_key, decode_write_value, encode_data_key, lower_bound, Cf, Lock, Value};
 
-/// Forward iterator over one CF's live entries across all levels. Stops after an error.
 pub struct MergeIter<'a> {
     engine: &'a Engine,
     cf: Cf,
-    /// The next key to seek from. `None` once exhausted.
     cursor: Option<Vec<u8>>,
 }
 
@@ -27,7 +20,6 @@ impl Iterator for MergeIter<'_> {
         let from = self.cursor.take()?;
         match self.engine.seek_cf_raw(self.cf, &from) {
             Ok(Some((key, value))) => {
-                // The smallest key greater than this one is `key ‖ 0x00`.
                 let mut next = key.clone();
                 next.push(0);
                 self.cursor = Some(next);
@@ -39,21 +31,19 @@ impl Iterator for MergeIter<'_> {
     }
 }
 
-/// `(key, commit_ts, value, is_delete)`. `value` is empty for a tombstone.
+/// `(key, commit_ts, value, is_delete)`.
 pub type VersionedKv = (Vec<u8>, u64, Vec<u8>, bool);
 
 impl Engine {
-    /// Every live entry of `cf` with key `>= from`.
     pub fn iter_cf(&self, cf: Cf, from: &[u8]) -> MergeIter<'_> {
         MergeIter { engine: self, cf, cursor: Some(from.to_vec()) }
     }
 
-    /// Snapshot range scan: `(user_key, value)` for each key in `[start, end)` visible at
-    /// `read_ts`, in key order. An empty `end` is unbounded and `limit` 0 is unlimited.
+    /// The `(user_key, value)` pairs in `[start, end)` visible at `read_ts`, in key order. An empty
+    /// `end` is unbounded and `limit` 0 is unlimited.
     ///
-    /// A lock is handled as in a point read: with `resolve` as in [`mvcc_get`](Self::mvcc_get), and
-    /// without as in [`mvcc_get_unresolved`](Self::mvcc_get_unresolved). A key that stays locked
-    /// fails the scan with `KeyIsLocked`, unless `limit` rows come before it.
+    /// With `resolve`, locks are resolved. A key that stays locked fails the scan with
+    /// `KeyIsLocked`, unless `limit` rows come before it.
     pub fn scan(
         &self,
         start: &[u8],
@@ -62,8 +52,8 @@ impl Engine {
         limit: usize,
         resolve: bool,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        // Check the locks first. A lock added later belongs to a transaction that commits after
-        // `read_ts`, so it cannot affect this scan.
+        // Check locks first: one added later commits after `read_ts`, so it cannot affect this
+        // scan.
         let mut from = start.to_vec();
         let blocked = loop {
             match self.first_lock(&from, end, read_ts)? {
@@ -81,7 +71,6 @@ impl Engine {
             if blocked.as_ref().is_some_and(|b| user_key >= *b) {
                 break;
             }
-            // `None` is a tombstone, or every version is newer than `read_ts`.
             if let Some(value) = self.read_committed(&user_key, read_ts)? {
                 out.push((user_key, value));
                 if limit != 0 && out.len() >= limit {
@@ -95,7 +84,6 @@ impl Engine {
         }
     }
 
-    /// The first key in `[start, end)` whose lock blocks a read at `read_ts`, with that lock.
     pub fn first_lock(&self, start: &[u8], end: &[u8], read_ts: u64) -> Result<Option<(Vec<u8>, Lock)>> {
         for entry in self.iter_cf(Cf::Lock, start) {
             let (key, value) = entry?;
@@ -110,11 +98,8 @@ impl Engine {
         Ok(None)
     }
 
-    /// The latest committed version of each key in `[start, end)`, tombstones included. An empty
-    /// `end` is unbounded and `limit` 0 is unlimited.
-    ///
-    /// AP anti-entropy uses this to reconcile replicas by last-writer-wins, comparing commit
-    /// timestamps (HLC stamps for AP keys). A delete must be reported because it can win too.
+    /// The latest version of each key in `[start, end)`, tombstones included, because a delete can
+    /// win last-writer-wins too.
     pub fn scan_versions(&self, start: &[u8], end: &[u8], limit: usize) -> Result<Vec<VersionedKv>> {
         let mut out = Vec::new();
         for entry in self.newest_versions(start, end) {
@@ -135,7 +120,6 @@ impl Engine {
         Ok(out)
     }
 
-    /// `(user_key, commit_ts, start_ts)` of the newest commit of each key in `[start, end)`.
     fn newest_versions<'a>(
         &'a self,
         start: &[u8],
@@ -156,7 +140,6 @@ impl Engine {
                     decode_write_value(&wval).ok_or_else(|| Error::corruption("write-cf value"))?;
                 Ok((key, commit_ts, start_ts))
             })
-            // A key's versions are contiguous and newest first, so keep only the first.
             .filter(move |entry| match entry {
                 Ok((key, _, _)) if last.as_ref() == Some(key) => false,
                 Ok((key, _, _)) => {
@@ -167,10 +150,8 @@ impl Engine {
             })
     }
 
-    /// Everything stored for the keys in `[start, end)`, as puts: every version with its real
-    /// timestamps, and in-flight locks with their staged values. An empty `end` is unbounded.
-    ///
-    /// The caller must ensure nothing writes to the range meanwhile.
+    /// Everything stored for the keys in `[start, end)`, locks included, as puts. Nothing may write
+    /// to the range meanwhile.
     pub fn dump_range(&self, start: &[u8], end: &[u8]) -> Result<WriteBatch> {
         let mut dump = WriteBatch::new();
         for cf in Cf::ALL {
@@ -182,10 +163,8 @@ impl Engine {
         Ok(dump)
     }
 
-    /// Make the stored state of `[start, end)` equal to `dump`, which must hold nothing outside
-    /// that range. One atomic batch of the differences, so it can be repeated at no cost.
-    ///
-    /// The caller must ensure nothing else writes to the range meanwhile.
+    /// Make the stored state of `[start, end)` equal to `dump`, in one atomic batch. Nothing else
+    /// may write to the range meanwhile.
     pub fn replace_range(&self, start: &[u8], end: &[u8], dump: WriteBatch) -> Result<()> {
         let mut existing: BTreeMap<(u8, Vec<u8>), WriteOp> = BTreeMap::new();
         for op in self.dump_range(start, end)?.ops {
@@ -275,7 +254,6 @@ mod tests {
         assert_eq!(keys(&two), vec![b"a".to_vec(), b"b".to_vec()]);
     }
 
-    /// Keys that are prefixes of each other, or hold the bytes the key encoding escapes.
     #[test]
     fn keys_that_are_prefixes_of_each_other_scan_in_order() {
         let (_d, e) = open();
@@ -321,7 +299,6 @@ mod tests {
 
     #[test]
     fn scan_merges_across_memtable_and_sstables() {
-        // A tiny threshold forces flushes, so the data spans several SSTables.
         let dir = tempfile::tempdir().unwrap();
         let mut opts = Options::new(dir.path());
         opts.memtable_size_threshold = 1;

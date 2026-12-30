@@ -1,8 +1,4 @@
-//! The manifest: which SSTables are live and how far the WAL has been flushed.
-//!
-//! Each flush rewrites the `MANIFEST` file atomically, so a crash leaves the old or the new
-//! image, never a torn one. Recovery opens the listed SSTables and skips WAL records at or below
-//! `last_flushed_seq`.
+//! Which SSTables are live and how far the WAL has been flushed. Replaced atomically on each flush.
 
 use std::path::{Path, PathBuf};
 
@@ -14,9 +10,9 @@ const MANIFEST_MAGIC: u64 = 0x4d414e_49463031; // "MANIF01"
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Manifest {
-    /// WAL records up to this seq are durable in SSTables, so recovery skips them.
+    /// Recovery skips WAL records up to this seq.
     pub last_flushed_seq: u64,
-    /// Live SSTable file numbers, oldest first.
+    /// File numbers, oldest first.
     pub sstables: Vec<u64>,
 }
 
@@ -25,7 +21,6 @@ impl Manifest {
         dir.join(MANIFEST_FILE)
     }
 
-    /// Load the manifest, or an empty one if none exists yet.
     pub fn load(dir: &Path) -> Result<Manifest> {
         match read_optional(&Self::path(dir))? {
             Some(data) => Self::decode(&data),
