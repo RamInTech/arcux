@@ -91,9 +91,8 @@ const AP_READ_TIMEOUT: Duration = Duration::from_millis(500);
 
 impl AppState {
     pub(crate) fn ap_for(&self, key: &[u8]) -> Option<u64> {
-        let ap = self.ap.as_ref()?;
         let region = self.regions.route(key)?;
-        ap.hosts(region.id).then_some(region.id)
+        self.ap.hosts(region.id).then_some(region.id)
     }
 
     /// Succeeds after the local write alone. Returns the HLC timestamp.
@@ -117,9 +116,7 @@ impl AppState {
         .await?
         .map_err(|e| Status::internal(format!("ap local write: {e}")))?;
         log_kv(&self.tables.snapshot(), region_id, self.node_id, "AP write (local, fanning out)", &key, ts);
-        if let Some(ap) = &self.ap {
-            ap.fanout(region_id, key, raw_value, is_delete, ts);
-        }
+        self.ap.fanout(region_id, key, raw_value, is_delete, ts);
         Ok(ts)
     }
 
@@ -140,10 +137,9 @@ impl AppState {
     /// Run one anti-entropy pass over every AP region hosted here. It only pulls, so the cluster
     /// converges because every node runs it.
     pub async fn reconcile_ap_once(&self) {
-        let Some(ap) = &self.ap else { return };
-        for region_id in ap.region_ids() {
+        for region_id in self.ap.region_ids() {
             let Some(region) = self.regions.by_id(region_id) else { continue };
-            for mut peer in ap.peers_of(region_id) {
+            for mut peer in self.ap.peers_of(region_id) {
                 let Ok(resp) = peer.ap_digest(kv::ApDigestRequest { region_id }).await else {
                     continue; // unreachable peer — try it next pass
                 };
@@ -219,7 +215,7 @@ impl AppState {
 
         let mut best = local;
         let mut peer_states = Vec::new(); // (peer client, that peer's version ts)
-        let peers = self.ap.as_ref().map(|ap| ap.peers_of(region_id)).unwrap_or_default();
+        let peers = self.ap.peers_of(region_id);
         let asked: Vec<_> = peers
             .into_iter()
             .map(|peer| {

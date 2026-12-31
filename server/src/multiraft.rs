@@ -35,15 +35,12 @@ pub struct RegionPlacement {
     pub peers: HashMap<u64, String>,
 }
 
+#[derive(Default)]
 pub struct MultiRaft {
     groups: RwLock<HashMap<u64, RaftGroup>>,
 }
 
 impl MultiRaft {
-    pub fn new(groups: HashMap<u64, RaftGroup>) -> MultiRaft {
-        MultiRaft { groups: RwLock::new(groups) }
-    }
-
     pub fn all(&self) -> Vec<RaftGroup> {
         self.groups.read().unwrap().values().cloned().collect()
     }

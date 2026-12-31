@@ -103,14 +103,11 @@ impl AppState {
             wanted.push(rs.region.clone());
             match rs.regime {
                 arcux_pd::Regime::Ap => {
-                    if let Some(ap) = self.ap.as_ref() {
-                        // Register again every time, because the replica set grows as nodes join.
-                        ap.insert(id, &self.peers_among(&rs.desired));
-                    }
+                    // Register again every time, because the replica set grows as nodes join.
+                    self.ap.insert(id, &self.peers_among(&rs.desired));
                 }
                 arcux_pd::Regime::Cp => {
-                    let already = self.raft.as_ref().and_then(|mr| mr.group(id)).is_some();
-                    if already {
+                    if self.raft.group(id).is_some() {
                         continue;
                     }
                     if rs.voters.contains(&self.node_id) {
@@ -162,7 +159,7 @@ impl AppState {
                 .map(|rs| rs.voters.iter().min() == Some(&self.node_id))
                 .unwrap_or(false);
             if is_first_voter {
-                if let Some(group) = self.raft.as_ref().and_then(|mr| mr.group(id)) {
+                if let Some(group) = self.raft.group(id) {
                     group.campaign().await;
                 }
             }
@@ -179,14 +176,13 @@ impl AppState {
     /// PD's voters must be newer than anything in the group's log, which may otherwise hold the
     /// change that adds this node and needs its vote.
     async fn stop_removed_replicas(&self, assigned: &[arcux_pd::ReplicaSet]) -> std::io::Result<()> {
-        let Some(mr) = self.raft.as_ref() else { return Ok(()) };
         for rs in assigned.iter().filter(|rs| !self.is_replica(rs)) {
             let id = rs.region.id;
-            let Some(group) = mr.group(id).filter(|g| rs.voters_index > g.last_log_index()) else { continue };
+            let Some(group) = self.raft.group(id).filter(|g| rs.voters_index > g.last_log_index()) else { continue };
             eprintln!("[raft region {id}] node {}: replaced while away — stopping", self.node_id);
             let kept = self.regions.list().into_iter().filter(|r| r.id != id).collect();
             self.regions.adopt(kept)?;
-            mr.remove(id);
+            self.raft.remove(id);
             group.stop().await;
         }
         Ok(())
@@ -232,7 +228,7 @@ impl AppState {
             .list()
             .iter()
             .map(|r| {
-                let regime = if self.ap.as_ref().is_some_and(|ap| ap.hosts(r.id)) {
+                let regime = if self.ap.hosts(r.id) {
                     arcux_pd::Regime::Ap
                 } else {
                     arcux_pd::Regime::Cp
@@ -252,7 +248,7 @@ impl AppState {
         &self,
         placement: RegionPlacement,
     ) -> Result<RaftGroup, Box<dyn std::error::Error + Send + Sync>> {
-        if let Some(g) = self.raft.as_ref().and_then(|mr| mr.group(placement.region_id)) {
+        if let Some(g) = self.raft.group(placement.region_id) {
             return Ok(g);
         }
         let mut regions = self.regions.list();
@@ -277,8 +273,7 @@ impl AppState {
         voters: Vec<u64>,
         peers: HashMap<u64, String>,
     ) -> Result<RaftGroup, Box<dyn std::error::Error + Send + Sync>> {
-        let mr = self.raft.as_ref().ok_or("node is not in replicated (multiraft) mode")?;
-        if let Some(g) = mr.group(region_id) {
+        if let Some(g) = self.raft.group(region_id) {
             return Ok(g);
         }
         let storage =
@@ -299,7 +294,7 @@ impl AppState {
             restore: make_restore(self.engine.clone(), self.regions.clone(), region_id, (start, end)),
             tick: Duration::from_millis(DEFAULT_RAFT_TICK_MS),
         });
-        Ok(mr.insert(region_id, group))
+        Ok(self.raft.insert(region_id, group))
     }
 
     /// Running Raft groups get the addresses too. An empty map changes nothing.
@@ -307,11 +302,9 @@ impl AppState {
         if addrs.is_empty() {
             return;
         }
-        if let Some(mr) = self.raft.as_ref() {
-            for group in mr.all() {
-                for (id, addr) in addrs.iter().filter(|(id, _)| **id != self.node_id) {
-                    group.add_peer(*id, addr);
-                }
+        for group in self.raft.all() {
+            for (id, addr) in addrs.iter().filter(|(id, _)| **id != self.node_id) {
+                group.add_peer(*id, addr);
             }
         }
         *self.peers.write().expect("peers poisoned") = addrs;
@@ -332,10 +325,9 @@ impl AppState {
     /// Move each region this node leads toward the voters PD wants, by at most one change per call.
     /// Keeps no state, so a refused change is retried on the next heartbeat.
     async fn drive_membership(&self) {
-        let Some(mr) = self.raft.as_ref() else { return };
         let desired = self.desired.read().expect("desired poisoned").clone();
         for (region_id, want) in desired {
-            let Some(group) = mr.group(region_id) else { continue };
+            let Some(group) = self.raft.group(region_id) else { continue };
             if !group.is_leader() {
                 continue;
             }

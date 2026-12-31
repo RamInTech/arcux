@@ -13,9 +13,7 @@ use crate::{run_blocking, AppState};
 
 impl AppState {
     pub(crate) fn group_for(&self, key: &[u8]) -> Option<RaftGroup> {
-        let mr = self.raft.as_ref()?;
-        let region = self.regions.route(key)?;
-        mr.group(region.id)
+        self.raft.group(self.regions.route(key)?.id)
     }
 
     /// The keys must share a region: its data may only change through its own log.

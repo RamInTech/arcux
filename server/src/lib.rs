@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -75,9 +74,8 @@ pub struct AppState {
     hb_interval_ms: AtomicU64,
     /// Tests raise it to isolate read-repair.
     ae_interval_ms: AtomicU64,
-    /// `None` means the node is not replicated.
-    raft: Option<MultiRaft>,
-    ap: Option<ApReplication>,
+    raft: MultiRaft,
+    ap: ApReplication,
     hlc: Arc<Hlc>,
     ap_digests: Mutex<HashMap<u64, (ap::DigestVersion, anti_entropy::Digest)>>,
     /// This node's copy of PD's catalog, refreshed by each new assignment.
@@ -93,44 +91,6 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// A single node with a local timestamp oracle and no PD, for benchmarks and tests.
-    pub fn open(opts: Options) -> arcux_engine::Result<Arc<AppState>> {
-        let clock = Arc::new(LocalClock::new());
-        Ok(Arc::new(AppState::assemble(opts, 1, clock, |dir| RegionRegistry::open(dir))?))
-    }
-
-    fn assemble(
-        opts: Options,
-        node_id: u64,
-        clock: Arc<dyn TimestampSource>,
-        open_regions: impl FnOnce(&Path) -> std::io::Result<RegionRegistry>,
-    ) -> arcux_engine::Result<AppState> {
-        // Before opening anything: using another node's Raft log would be unsafe.
-        arcux_pd::format::check_or_init(&opts.data_dir, "data")?;
-        let store_id = arcux_pd::format::claim_identity(&opts.data_dir, "node", node_id)?;
-        let regions = open_regions(&opts.data_dir)?;
-        Ok(AppState {
-            engine: Arc::new(Engine::open(opts)?),
-            node_id,
-            store_id,
-            in_flight: memlock::InFlight::new(),
-            clock: RwLock::new(clock),
-            regions: Arc::new(regions),
-            pd: OnceLock::new(),
-            hb_interval_ms: AtomicU64::new(DEFAULT_HEARTBEAT_MS),
-            ae_interval_ms: AtomicU64::new(DEFAULT_ANTI_ENTROPY_MS),
-            raft: None,
-            ap: None,
-            hlc: Arc::new(Hlc::new(node_id)),
-            ap_digests: Default::default(),
-            tables: catalog::Catalog::bootstrap(),
-            peers: Default::default(),
-            applied_catalog_version: AtomicU64::new(0),
-            reconciling: Default::default(),
-            desired: Default::default(),
-        })
-    }
-
     pub fn open_replicated(
         opts: Options,
         node_id: u64,
@@ -158,13 +118,32 @@ impl AppState {
         placements: Vec<RegionPlacement>,
         clock: Arc<dyn TimestampSource>,
     ) -> Result<Arc<AppState>, Box<dyn std::error::Error + Send + Sync>> {
-        let mut state =
-            AppState::assemble(opts, node_id, clock, |dir| RegionRegistry::open_empty(dir, node_id))?;
-        let ap = ApReplication::new();
+        // Before opening anything: using another node's Raft log would be unsafe.
+        arcux_pd::format::check_or_init(&opts.data_dir, "data")?;
+        let store_id = arcux_pd::format::claim_identity(&opts.data_dir, "node", node_id)?;
+        let regions = RegionRegistry::open_empty(&opts.data_dir, node_id)?;
         // Every placement is expected to share one replica set.
-        if let Some(first) = placements.first() {
-            state.peers = RwLock::new(first.peers.clone());
-        }
+        let peers = placements.first().map(|p| p.peers.clone()).unwrap_or_default();
+        let state = AppState {
+            engine: Arc::new(Engine::open(opts)?),
+            node_id,
+            store_id,
+            in_flight: memlock::InFlight::new(),
+            clock: RwLock::new(clock),
+            regions: Arc::new(regions),
+            pd: OnceLock::new(),
+            hb_interval_ms: AtomicU64::new(DEFAULT_HEARTBEAT_MS),
+            ae_interval_ms: AtomicU64::new(DEFAULT_ANTI_ENTROPY_MS),
+            raft: MultiRaft::default(),
+            ap: ApReplication::new(),
+            hlc: Arc::new(Hlc::new(node_id)),
+            ap_digests: Default::default(),
+            tables: catalog::Catalog::bootstrap(),
+            peers: RwLock::new(peers),
+            applied_catalog_version: AtomicU64::new(0),
+            reconciling: Default::default(),
+            desired: Default::default(),
+        };
         let ranges = placements.iter().map(|p| Region {
             id: p.region_id,
             start: p.start.clone(),
@@ -172,19 +151,17 @@ impl AppState {
             epoch: p.epoch,
         });
         state.regions.adopt(ranges.collect())?;
-        state.raft = Some(MultiRaft::new(HashMap::new()));
         for p in placements {
             match p.regime {
                 Regime::Cp => drop(state.start_cp_group(p.region_id, p.start, p.end, p.voters, p.peers)?),
-                Regime::Ap => ap.insert(p.region_id, &p.peers),
+                Regime::Ap => state.ap.insert(p.region_id, &p.peers),
             }
         }
-        state.ap = Some(ap);
         Ok(Arc::new(state))
     }
 
     pub fn raft_group(&self, region_id: u64) -> Option<RaftGroup> {
-        self.raft.as_ref()?.group(region_id)
+        self.raft.group(region_id)
     }
 
     /// An unknown name is `failed_precondition`, because `not_found` would read as "no such key".
@@ -286,15 +263,13 @@ where
     });
 
     // Runs even with no AP region, because one may be created later.
-    let ae_handle = state.ap.as_ref().map(|_| {
-        let ae = state.clone();
-        tokio::spawn(async move {
-            loop {
-                let ms = ae.ae_interval_ms.load(Ordering::Relaxed).max(1);
-                tokio::time::sleep(Duration::from_millis(ms)).await;
-                ae.reconcile_ap_once().await;
-            }
-        })
+    let ae = state.clone();
+    let ae_handle = tokio::spawn(async move {
+        loop {
+            let ms = ae.ae_interval_ms.load(Ordering::Relaxed).max(1);
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            ae.reconcile_ap_once().await;
+        }
     });
 
     // A stopped node must not keep sending heartbeats, which would block re-elections.
@@ -311,12 +286,8 @@ where
     if let Some(h) = hb_handle {
         h.abort();
     }
-    if let Some(h) = ae_handle {
-        h.abort();
-    }
-    if let Some(mr) = &shutdown_state.raft {
-        mr.shutdown();
-    }
+    ae_handle.abort();
+    shutdown_state.raft.shutdown();
     result
 }
 

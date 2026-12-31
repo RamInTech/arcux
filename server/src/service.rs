@@ -3,25 +3,19 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use arcux_engine::{Error, Mutation, Transaction, TxnStatus, Value};
+use arcux_engine::{Error, Value};
 use arcux_rpc::kv::kv_service_server::KvService;
-use arcux_rpc::kv;
+use arcux_rpc::kv::{self, Context, KeyError};
 use arcux_rpc::pd;
 use arcux_rpc::raft;
 use arcux_rpc::raft::raft_service_server::RaftService;
 use tonic::{Request, Response, Status};
 
-use crate::apply::{prewrite_region, resolve_keys};
-use crate::clock::TsoUnavailable;
 use crate::multiraft::Regime;
 use crate::raft_group::{RaftGroup, ReadResult};
 use crate::request_log::log_kv;
 use crate::wire::*;
 use crate::{anti_entropy, catalog, regime_name, run_blocking, AppState};
-
-/// An autocommit lock's lifetime, about 16 seconds: the TSO keeps milliseconds above 18 logical
-/// bits.
-const AUTOCOMMIT_LEASE: u64 = 1 << 32;
 
 #[derive(Clone)]
 pub struct KvApi {
@@ -94,28 +88,12 @@ impl KvService for KvApi {
         if req.mutations.iter().any(|m| self.state.ap_for(&m.key).is_some()) {
             return Err(ap_no_txn());
         }
-        if self.state.raft.is_some() {
-            // Route by the mutations' region, not the primary's, which may be elsewhere.
-            let error = match self.state.group_for_all(req.mutations.iter().map(|m| &m.key)) {
-                Ok(g) => self.state.replicated_prewrite(&g, req).await?,
-                Err(ke) => Some(ke),
-            };
-            return Ok(Response::new(kv::PrewriteResponse { errors: error.into_iter().collect() }));
-        }
-        if let Some(ke) = self.state.check_context(&req.context, &req.primary) {
-            return Ok(Response::new(kv::PrewriteResponse { errors: vec![ke] }));
-        }
-        let state = self.state.clone();
-        let res = run_blocking(move || {
-            let muts: Vec<Mutation> = req.mutations.iter().map(to_engine_mutation).collect();
-            prewrite_region(&state.engine, &muts, &req.primary, req.start_ts, req.ttl)
-        })
-        .await?;
-
-        match res {
-            Ok(()) => Ok(Response::new(kv::PrewriteResponse { errors: vec![] })),
-            Err(e) => Ok(Response::new(kv::PrewriteResponse { errors: vec![classify(e)?] })),
-        }
+        // Route by the mutations' region, not the primary's, which may be elsewhere.
+        let error = match self.state.group_for_all(req.mutations.iter().map(|m| &m.key)) {
+            Ok(g) => self.state.replicated_prewrite(&g, req).await?,
+            Err(ke) => Some(ke),
+        };
+        Ok(Response::new(kv::PrewriteResponse { errors: error.into_iter().collect() }))
     }
 
     async fn commit(
@@ -126,41 +104,12 @@ impl KvService for KvApi {
         if self.state.ap_for(&req.primary).is_some() {
             return Err(ap_no_txn());
         }
-        if self.state.raft.is_some() {
-            let (commit_ts, error) =
-                match self.state.group_for_all(std::iter::once(&req.primary).chain(&req.keys)) {
-                    Ok(g) => self.state.replicated_commit(&g, req).await?,
-                    Err(ke) => (0, Some(ke)),
-                };
-            return Ok(Response::new(kv::CommitResponse { commit_ts, error }));
-        }
-        if let Some(ke) = self.state.check_context(&req.context, &req.primary) {
-            return Ok(Response::new(kv::CommitResponse { commit_ts: 0, error: Some(ke) }));
-        }
-        let state = self.state.clone();
-        // Percolator needs `commit_ts` to be allocated after the prewrite.
-        let clock = self.state.clock();
-        let commit_ts = run_blocking(move || clock.now()).await??;
-        let res = run_blocking(move || {
-            // Commit reads only the keys, so the values are placeholders. The primary must come
-            // first.
-            let mut muts = vec![Mutation::delete(req.primary.clone())];
-            for k in &req.keys {
-                if k != &req.primary {
-                    muts.push(Mutation::delete(k.clone()));
-                }
-            }
-            let txn = Transaction::new(&state.engine, req.start_ts, muts)?;
-            txn.commit(commit_ts)
-        })
-        .await?;
-
-        match res {
-            Ok(commit_ts) => Ok(Response::new(kv::CommitResponse { commit_ts, error: None })),
-            Err(e) => {
-                Ok(Response::new(kv::CommitResponse { commit_ts: 0, error: Some(classify(e)?) }))
-            }
-        }
+        let (commit_ts, error) =
+            match self.state.group_for_all(std::iter::once(&req.primary).chain(&req.keys)) {
+                Ok(g) => self.state.replicated_commit(&g, req).await?,
+                Err(ke) => (0, Some(ke)),
+            };
+        Ok(Response::new(kv::CommitResponse { commit_ts, error }))
     }
 
     async fn get(
@@ -169,63 +118,40 @@ impl KvService for KvApi {
     ) -> Result<Response<kv::GetResponse>, Status> {
         let mut req = request.into_inner();
         req.key = self.state.stored_key(&req.table, &req.key)?;
+        let reply = |result: Result<Option<Vec<u8>>, KeyError>, read_ts| {
+            let (value, error) = match result {
+                Ok(value) => (value, None),
+                Err(ke) => (None, Some(ke)),
+            };
+            let found = value.is_some();
+            Ok(Response::new(kv::GetResponse { found, value: value.unwrap_or_default(), error, read_ts }))
+        };
         if let Some(ke) = self.state.check_context(&req.context, &req.key) {
-            return Ok(Response::new(kv::GetResponse {
-                found: false,
-                value: vec![],
-                error: Some(ke),
-                read_ts: 0,
-            }));
+            return reply(Err(ke), 0);
         }
         if let Some(region_id) = self.state.ap_for(&req.key) {
             log_kv(&self.state.tables.snapshot(), region_id, self.state.node_id, "GET (AP, read-repair)", &req.key, 0);
-            let res = self.state.ap_read_repair(region_id, &req.key).await?;
-            return Ok(Response::new(match res {
-                Ok(found) => kv::GetResponse {
-                    found: found.is_some(),
-                    value: found.unwrap_or_default(),
-                    error: None,
-                    read_ts: 0,
-                },
-                Err(e) => kv::GetResponse {
-                    found: false,
-                    value: vec![],
-                    error: Some(classify(e)?),
-                    read_ts: 0,
-                },
-            }));
-        }
-        if self.state.raft.is_some() {
-            // A leader cut off from the cluster still believes it leads and would return stale
-            // values, so a majority must confirm it first.
-            let err = match self.state.group_for(&req.key) {
-                Some(g) => match g.read_index().await {
-                    ReadResult::Ready => None,
-                    ReadResult::NotLeader { leader_hint } => Some(not_leader(leader_hint)),
-                },
-                None => Some(region_stale(0)),
+            return match self.state.ap_read_repair(region_id, &req.key).await? {
+                Ok(value) => reply(Ok(value), 0),
+                Err(e) => reply(Err(classify(e)?), 0),
             };
-            if let Some(error) = err {
-                return Ok(Response::new(kv::GetResponse {
-                    found: false,
-                    value: vec![],
-                    error: Some(error),
-                    read_ts: 0,
-                }));
-            }
+        }
+        // A leader cut off from the cluster still believes it leads and would return stale values,
+        // so a majority must confirm it first.
+        let Some(group) = self.state.group_for(&req.key) else {
+            return reply(Err(region_stale(0)), 0);
+        };
+        if let ReadResult::NotLeader { leader_hint } = group.read_index().await {
+            return reply(Err(not_leader(leader_hint)), 0);
         }
         log_kv(
             &self.state.tables.snapshot(),
             self.state.regions.route(&req.key).map(|r| r.id).unwrap_or(0),
             self.state.node_id,
-            "GET (leader/direct)",
+            "GET (leader)",
             &req.key,
             0,
         );
-        let state = self.state.clone();
-        // Resolving a lock must go through Raft, so a replicated read only reports it.
-        let replicated = self.state.raft.is_some();
-        let key = req.key.clone();
         // Take the timestamp first: it decides which in-flight writes this read must wait for.
         let read_ts = if req.read_ts == 0 {
             let clock = self.state.clock();
@@ -234,45 +160,20 @@ impl KvService for KvApi {
             req.read_ts
         };
         // `[key, key ++ 0x00)` covers this key alone.
-        let mut after = key.clone();
+        let mut after = req.key.clone();
         after.push(0);
-        self.state.await_in_flight(&key, &after, read_ts).await?;
-        let res = run_blocking(move || {
-            if replicated {
-                state.engine.mvcc_get_unresolved(&req.key, read_ts)
-            } else {
-                state.engine.mvcc_get(&req.key, read_ts)
-            }
-        })
-        .await?;
-
-        match res {
-            Ok(Some(value)) => {
-                Ok(Response::new(kv::GetResponse { found: true, value, error: None, read_ts }))
-            }
-            Ok(None) => Ok(Response::new(kv::GetResponse {
-                found: false,
-                value: vec![],
-                error: None,
-                read_ts,
-            })),
+        self.state.await_in_flight(&req.key, &after, read_ts).await?;
+        // Resolving a lock must go through Raft, so a read only reports it.
+        let (engine, key) = (self.state.engine.clone(), req.key.clone());
+        match run_blocking(move || engine.mvcc_get_unresolved(&key, read_ts)).await? {
+            Ok(value) => reply(Ok(value), read_ts),
             Err(e) => {
-                if replicated && matches!(e, Error::KeyIsLocked(_)) {
-                    if let Some(locked) = self.state.locked_key_error(&key).await? {
-                        return Ok(Response::new(kv::GetResponse {
-                            found: false,
-                            value: vec![],
-                            error: Some(locked),
-                            read_ts,
-                        }));
+                if matches!(e, Error::KeyIsLocked(_)) {
+                    if let Some(locked) = self.state.locked_key_error(&req.key).await? {
+                        return reply(Err(locked), read_ts);
                     }
                 }
-                Ok(Response::new(kv::GetResponse {
-                    found: false,
-                    value: vec![],
-                    error: Some(classify(e)?),
-                    read_ts,
-                }))
+                reply(Err(classify(e)?), read_ts)
             }
         }
     }
@@ -281,58 +182,20 @@ impl KvService for KvApi {
         &self,
         request: Request<kv::PutRequest>,
     ) -> Result<Response<kv::PutResponse>, Status> {
-        let mut req = request.into_inner();
-        req.key = self.state.stored_key(&req.table, &req.key)?;
-        if let Some(ke) = self.state.check_context(&req.context, &req.key) {
-            return Ok(Response::new(kv::PutResponse { commit_ts: 0, error: Some(ke) }));
-        }
-        if let Some(region_id) = self.state.ap_for(&req.key) {
-            let commit_ts = self.state.ap_write(region_id, req.key, Value::Put(req.value)).await?;
-            return Ok(Response::new(kv::PutResponse { commit_ts, error: None }));
-        }
-        if self.state.raft.is_some() {
-            let Some(g) = self.state.group_for(&req.key) else {
-                return Ok(Response::new(kv::PutResponse { commit_ts: 0, error: Some(region_stale(0)) }));
-            };
-            let (commit_ts, error) =
-                self.state.replicated_autocommit(&g, req.key, Value::Put(req.value)).await?;
-            return Ok(Response::new(kv::PutResponse { commit_ts, error }));
-        }
-        let res = self.autocommit(Mutation::put(req.key, req.value)).await?;
-        match res {
-            Ok(commit_ts) => Ok(Response::new(kv::PutResponse { commit_ts, error: None })),
-            Err(e) => Ok(Response::new(kv::PutResponse { commit_ts: 0, error: Some(classify(e)?) })),
-        }
+        let req = request.into_inner();
+        let (commit_ts, error) =
+            self.write(&req.table, &req.key, Value::Put(req.value), &req.context).await?;
+        Ok(Response::new(kv::PutResponse { commit_ts, error }))
     }
 
     async fn delete(
         &self,
         request: Request<kv::DeleteRequest>,
     ) -> Result<Response<kv::DeleteResponse>, Status> {
-        let mut req = request.into_inner();
-        req.key = self.state.stored_key(&req.table, &req.key)?;
-        if let Some(ke) = self.state.check_context(&req.context, &req.key) {
-            return Ok(Response::new(kv::DeleteResponse { commit_ts: 0, error: Some(ke) }));
-        }
-        if let Some(region_id) = self.state.ap_for(&req.key) {
-            let commit_ts = self.state.ap_write(region_id, req.key, Value::Delete).await?;
-            return Ok(Response::new(kv::DeleteResponse { commit_ts, error: None }));
-        }
-        if self.state.raft.is_some() {
-            let Some(g) = self.state.group_for(&req.key) else {
-                return Ok(Response::new(kv::DeleteResponse { commit_ts: 0, error: Some(region_stale(0)) }));
-            };
-            let (commit_ts, error) =
-                self.state.replicated_autocommit(&g, req.key, Value::Delete).await?;
-            return Ok(Response::new(kv::DeleteResponse { commit_ts, error }));
-        }
-        let res = self.autocommit(Mutation::delete(req.key)).await?;
-        match res {
-            Ok(commit_ts) => Ok(Response::new(kv::DeleteResponse { commit_ts, error: None })),
-            Err(e) => {
-                Ok(Response::new(kv::DeleteResponse { commit_ts: 0, error: Some(classify(e)?) }))
-            }
-        }
+        let req = request.into_inner();
+        let (commit_ts, error) =
+            self.write(&req.table, &req.key, Value::Delete, &req.context).await?;
+        Ok(Response::new(kv::DeleteResponse { commit_ts, error }))
     }
 
     async fn scan(
@@ -360,26 +223,19 @@ impl KvService for KvApi {
         if self.state.check_context(&req.context, &req.start_key).is_some() {
             return Err(Status::failed_precondition("region stale; re-resolve and rescan"));
         }
-        // As in `get`: AP reads the newest versions, CP needs a confirmed leader, and an
-        // unreplicated node may resolve locks.
-        let (use_max_ts, resolve) = if self.state.ap_for(&req.start_key).is_some() {
-            (true, false)
-        } else if self.state.raft.is_some() {
-            match self.state.group_for(&req.start_key) {
-                Some(g) => match g.read_index().await {
-                    ReadResult::Ready => (false, false),
-                    ReadResult::NotLeader { .. } => {
-                        return Err(Status::unavailable("not the region leader; scan on the leader"))
-                    }
-                },
-                None => return Err(Status::failed_precondition("region not hosted on this node")),
+        // As in `get`: AP reads the newest versions, and CP needs a confirmed leader.
+        let newest = self.state.ap_for(&req.start_key).is_some();
+        if !newest {
+            let Some(group) = self.state.group_for(&req.start_key) else {
+                return Err(Status::failed_precondition("region not hosted on this node"));
+            };
+            if let ReadResult::NotLeader { .. } = group.read_index().await {
+                return Err(Status::unavailable("not the region leader; scan on the leader"));
             }
-        } else {
-            (false, true)
-        };
+        }
 
         let state = self.state.clone();
-        let read_ts = if use_max_ts {
+        let read_ts = if newest {
             u64::MAX
         } else if req.read_ts == 0 {
             let clock = self.state.clock();
@@ -390,7 +246,7 @@ impl KvService for KvApi {
         // Without this wait, the scan would silently skip a row still in flight.
         self.state.await_in_flight(&req.start_key, &req.end_key, read_ts).await?;
         let scanned = run_blocking(move || loop {
-            match state.engine.scan(&req.start_key, &req.end_key, read_ts, req.limit as usize, resolve) {
+            match state.engine.scan(&req.start_key, &req.end_key, read_ts, req.limit as usize, false) {
                 Err(Error::KeyIsLocked(_)) => {
                     // Report which lock, so the client can resolve it. If it is gone, scan again.
                     if let Some(l) = state.engine.first_lock(&req.start_key, &req.end_key, read_ts)? {
@@ -557,19 +413,6 @@ impl KvService for KvApi {
         request: Request<kv::CheckTxnStatusRequest>,
     ) -> Result<Response<kv::CheckTxnStatusResponse>, Status> {
         let req = request.into_inner();
-        if self.state.raft.is_none() {
-            let state = self.state.clone();
-            let status = run_blocking(move || {
-                state.engine.check_txn_status(&req.primary, req.start_ts, req.now_ts)
-            })
-            .await?
-            .map_err(|e| Status::internal(format!("check_txn_status: {e}")))?;
-            return Ok(Response::new(match status {
-                TxnStatus::Committed(commit_ts) => committed_status(commit_ts),
-                TxnStatus::RolledBack => rolled_back_status(),
-                TxnStatus::Locked { ttl } => locked_status(ttl),
-            }));
-        }
         let Some(g) = self.state.group_for(&req.primary) else {
             return Ok(Response::new(check_status_err(region_stale(0))));
         };
@@ -582,42 +425,34 @@ impl KvService for KvApi {
         request: Request<kv::ResolveLockRequest>,
     ) -> Result<Response<kv::ResolveLockResponse>, Status> {
         let req = request.into_inner();
-        let error = if self.state.raft.is_none() {
-            let state = self.state.clone();
-            run_blocking(move || resolve_keys(&state.engine, &req.keys, req.start_ts, req.commit_ts))
-                .await?
-                .map_err(|e| Status::internal(format!("resolve_lock: {e}")))?;
-            None
-        } else {
-            match self.state.group_for_all(req.keys.iter()) {
-                Ok(g) => self.state.replicated_resolve(&g, req.keys, req.start_ts, req.commit_ts).await?,
-                Err(ke) => Some(ke),
-            }
+        let error = match self.state.group_for_all(req.keys.iter()) {
+            Ok(g) => self.state.replicated_resolve(&g, req.keys, req.start_ts, req.commit_ts).await?,
+            Err(ke) => Some(ke),
         };
         Ok(Response::new(kv::ResolveLockResponse { error }))
     }
 }
 
 impl KvApi {
-    async fn autocommit(&self, m: Mutation) -> Result<Result<u64, Error>, Status> {
-        let state = self.state.clone();
-        let res = run_blocking(move || -> Result<Result<u64, Error>, TsoUnavailable> {
-            let clock = state.clock();
-            let start_ts = clock.now()?;
-            let txn = match Transaction::new(&state.engine, start_ts, vec![m]) {
-                Ok(t) => t,
-                Err(e) => return Ok(Err(e)),
-            };
-            if let Err(e) = txn.prewrite(start_ts.saturating_add(AUTOCOMMIT_LEASE)) {
-                return Ok(Err(e));
-            }
-            // Percolator needs this after the prewrite. If it fails, the lock stays until its lease
-            // expires.
-            let commit_ts = clock.now()?;
-            Ok(txn.commit(commit_ts))
-        })
-        .await?;
-        Ok(res?)
+    /// Returns `(commit_ts, error)`, with `commit_ts` 0 on error.
+    async fn write(
+        &self,
+        table: &str,
+        key: &[u8],
+        value: Value,
+        context: &Option<Context>,
+    ) -> Result<(u64, Option<KeyError>), Status> {
+        let key = self.state.stored_key(table, key)?;
+        if let Some(ke) = self.state.check_context(context, &key) {
+            return Ok((0, Some(ke)));
+        }
+        if let Some(region_id) = self.state.ap_for(&key) {
+            return Ok((self.state.ap_write(region_id, key, value).await?, None));
+        }
+        match self.state.group_for(&key) {
+            Some(g) => self.state.replicated_autocommit(&g, key, value).await,
+            None => Ok((0, Some(region_stale(0)))),
+        }
     }
 }
 

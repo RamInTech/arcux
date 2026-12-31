@@ -52,29 +52,16 @@ impl RegionRegistry {
         RegionRegistry { state: Mutex::new(State { regions: Vec::new(), next_id: 1 }), path: None }
     }
 
-    pub fn open(dir: impl AsRef<Path>) -> std::io::Result<RegionRegistry> {
-        Self::open_inner(dir, true, 2)
-    }
-
-    /// Like [`open`](Self::open), but a fresh node starts with no regions and adopts them from PD,
-    /// so no two nodes each claim the whole keyspace.
+    /// A fresh node starts with no regions and adopts them from PD, so no two nodes each claim the
+    /// whole keyspace.
     pub fn open_empty(dir: impl AsRef<Path>, node_id: u64) -> std::io::Result<RegionRegistry> {
-        Self::open_inner(dir, false, region_id(node_id, 1))
-    }
-
-    fn open_inner(
-        dir: impl AsRef<Path>,
-        bootstrap: bool,
-        empty_next_id: u64,
-    ) -> std::io::Result<RegionRegistry> {
         let dir = dir.as_ref();
         std::fs::create_dir_all(dir)?;
         let path = dir.join(REGIONS_FILE);
         let state = match read_optional(&path)? {
             Some(bytes) => decode_state(&bytes)
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "region table corrupt"))?,
-            None if bootstrap => State { regions: vec![whole_keyspace(1)], next_id: 2 },
-            None => State { regions: Vec::new(), next_id: empty_next_id },
+            None => State { regions: Vec::new(), next_id: region_id(node_id, 1) },
         };
         let reg = RegionRegistry { state: Mutex::new(state), path: Some(path) };
         reg.persist()?; // materialize the table on first start
@@ -360,11 +347,12 @@ mod tests {
     fn persists_and_reloads() {
         let dir = tempfile::tempdir().unwrap();
         {
-            let reg = RegionRegistry::open(dir.path()).unwrap();
+            let reg = RegionRegistry::open_empty(dir.path(), 1).unwrap();
+            reg.adopt(vec![whole_keyspace(1)]).unwrap();
             reg.split(b"m").unwrap();
             reg.split(b"t").unwrap();
         }
-        let reg = RegionRegistry::open(dir.path()).unwrap();
+        let reg = RegionRegistry::open_empty(dir.path(), 1).unwrap();
         let regions = reg.list();
         assert_eq!(regions.len(), 3);
         // Or a restarted node could accept a stale client's epoch.

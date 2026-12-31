@@ -195,7 +195,7 @@ mod tests {
     fn a_snapshot_covers_the_regions_current_range_not_its_founding_one() {
         let dir = tempfile::tempdir().expect("tempdir");
         let engine = Arc::new(Engine::open(Options::new(dir.path().join("engine"))).expect("engine"));
-        let regions = Arc::new(RegionRegistry::open(dir.path().join("regions")).expect("regions"));
+        let regions = Arc::new(RegionRegistry::in_memory());
         let region_id = regions.list()[0].id;
 
         for key in [catalog::table_key(0, b"a"), catalog::table_key(1, b"o1")] {
@@ -232,7 +232,7 @@ mod tests {
         fn new() -> Replica {
             let dir = tempfile::tempdir().expect("tempdir");
             let engine = Arc::new(Engine::open(Options::new(dir.path().join("engine"))).expect("engine"));
-            let regions = Arc::new(RegionRegistry::open(dir.path().join("regions")).expect("regions"));
+            let regions = Arc::new(RegionRegistry::in_memory());
             regions.split(&catalog::table_range(1).0).expect("split");
             let tables = catalog::Catalog::bootstrap();
             let apply = make_apply(engine.clone(), tables, 1, 1);

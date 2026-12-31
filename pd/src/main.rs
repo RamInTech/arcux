@@ -73,7 +73,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
-    // For tests that want a PD with no log. It has no region table, so `create_table` is refused.
     let id = node_id.unwrap_or(1);
     let (addrs, bind) = topology(id, cluster, listen, peers)?;
     let data_dir = data_dir.unwrap_or_else(|| format!("./arcux-pd-n{id}"));
