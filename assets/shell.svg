@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 438" width="900" height="438" role="img" aria-labelledby="t d">
+<title id="t">An arcux shell session</title>
+<desc id="d">Creating a CP table and an AP table, then writing to and reading from each in the arcux shell.</desc>
+<style>
+text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:16.5px;fill:#e6edf3}
+.p{fill:#58a6ff} .d{fill:#9da7b3} .n{font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;font-size:15px}
+@media (prefers-reduced-motion:no-preference){
+.m{animation-duration:16s;animation-iteration-count:infinite;animation-timing-function:linear}
+.a1{animation-name:a1}
+.a2{animation-name:a2}
+.a3{animation-name:a3}
+.a4{animation-name:a4}
+.a5{animation-name:a5}
+.a6{animation-name:a6}
+.a7{animation-name:a7}
+.a8{animation-name:a8}
+.a9{animation-name:a9}
+.a10{animation-name:a10}
+.a11{animation-name:a11}
+.a12{animation-name:a12}
+.a13{animation-name:a13}
+.a14{animation-name:a14}
+.a15{animation-name:a15}
+.a16{animation-name:a16}
+.a17{animation-name:a17}
+.a18{animation-name:a18}
+.a19{animation-name:a19}
+.a20{animation-name:a20}
+.a21{animation-name:a21}
+}
+@keyframes a1{0%{opacity:0}1.5625%{opacity:0}1.6125%{opacity:1}98.5%{opacity:1}99.5%{opacity:0}100%{opacity:0}}
+@keyframes a2{0%{opacity:0;transform:translateX(0)}1.5625%{opacity:0}1.6125%{opacity:1}3.75%{opacity:1;transform:translateX(0);animation-timing-function:steps(22)}11.3125%{opacity:1;transform:translateX(217.8px)}12.7125%{opacity:1;transform:translateX(217.8px)}12.7625%{opacity:0;transform:translateX(217.8px)}100%{opacity:0;transform:translateX(217.8px)}}
+@keyframes a3{0%{opacity:0}13.5%{opacity:0}13.55%{opacity:1}98.5%{opacity:1}99.5%{opacity:0}100%{opacity:0}}
+@keyframes a4{0%{opacity:0}17.25%{opacity:0}17.3%{opacity:1}98.5%{opacity:1}99.5%{opacity:0}100%{opacity:0}}
+@keyframes a5{0%{opacity:0;transform:translateX(0)}17.25%{opacity:0}17.3%{opacity:1}19.4375%{opacity:1;transform:translateX(0);animation-timing-function:steps(21)}26.6563%{opacity:1;transform:translateX(207.9px)}28.0563%{opacity:1;transform:translateX(207.9px)}28.1063%{opacity:0;transform:translateX(207.9px)}100%{opacity:0;transform:translateX(207.9px)}}
+@keyframes a6{0%{opacity:0}28.8438%{opacity:0}28.8938%{opacity:1}98.5%{opacity:1}99.5%{opacity:0}100%{opacity:0}}
+@keyframes a7{0%{opacity:0}32.5938%{opacity:0}32.6438%{opacity:1}98.5%{opacity:1}99.5%{opacity:0}100%{opacity:0}}
+@keyframes a8{0%{opacity:0;transform:translateX(0)}32.5938%{opacity:0}32.6438%{opacity:1}34.7812%{opacity:1;transform:translateX(0);animation-timing-function:steps(20)}41.6563%{opacity:1;transform:translateX(198px)}43.0563%{opacity:1;transform:translateX(198px)}43.1063%{opacity:0;transform:translateX(198px)}100%{opacity:0;transform:translateX(198px)}}
+@keyframes a9{0%{opacity:0}43.8438%{opacity:0}43.8937%{opacity:1}98.5%{opacity:1}99.5%{opacity:0}100%{opacity:0}}
+@keyframes a10{0%{opacity:0}43.8438%{opacity:0}43.8937%{opacity:1}98.5%{opacity:1}99.5%{opacity:0}100%{opacity:0}}
+@keyframes a11{0%{opacity:0}47.5938%{opacity:0}47.6438%{opacity:1}98.5%{opacity:1}99.5%{opacity:0}100%{opacity:0}}
+@keyframes a12{0%{opacity:0;transform:translateX(0)}47.5938%{opacity:0}47.6438%{opacity:1}49.7813%{opacity:1;transform:translateX(0);animation-timing-function:steps(16)}55.2813%{opacity:1;transform:translateX(158.4px)}56.6813%{opacity:1;transform:translateX(158.4px)}56.7313%{opacity:0;transform:translateX(158.4px)}100%{opacity:0;transform:translateX(158.4px)}}
+@keyframes a13{0%{opacity:0}57.4688%{opacity:0}57.5187%{opacity:1}98.5%{opacity:1}99.5%{opacity:0}100%{opacity:0}}
+@keyframes a14{0%{opacity:0}61.2188%{opacity:0}61.2687%{opacity:1}98.5%{opacity:1}99.5%{opacity:0}100%{opacity:0}}
+@keyframes a15{0%{opacity:0;transform:translateX(0)}61.2188%{opacity:0}61.2687%{opacity:1}63.4062%{opacity:1;transform:translateX(0);animation-timing-function:steps(19)}69.9375%{opacity:1;transform:translateX(188.1px)}71.3375%{opacity:1;transform:translateX(188.1px)}71.3875%{opacity:0;transform:translateX(188.1px)}100%{opacity:0;transform:translateX(188.1px)}}
+@keyframes a16{0%{opacity:0}72.125%{opacity:0}72.175%{opacity:1}98.5%{opacity:1}99.5%{opacity:0}100%{opacity:0}}
+@keyframes a17{0%{opacity:0}72.125%{opacity:0}72.175%{opacity:1}98.5%{opacity:1}99.5%{opacity:0}100%{opacity:0}}
+@keyframes a18{0%{opacity:0}75.875%{opacity:0}75.925%{opacity:1}98.5%{opacity:1}99.5%{opacity:0}100%{opacity:0}}
+@keyframes a19{0%{opacity:0;transform:translateX(0)}75.875%{opacity:0}75.925%{opacity:1}78.0625%{opacity:1;transform:translateX(0);animation-timing-function:steps(10)}81.5%{opacity:1;transform:translateX(99px)}82.9%{opacity:1;transform:translateX(99px)}82.95%{opacity:0;transform:translateX(99px)}100%{opacity:0;transform:translateX(99px)}}
+@keyframes a20{0%{opacity:0}83.6875%{opacity:0}83.7375%{opacity:1}98.5%{opacity:1}99.5%{opacity:0}100%{opacity:0}}
+@keyframes a21{0%{opacity:0}84.3125%{opacity:0}84.3625%{opacity:1}98.5%{opacity:1}99.5%{opacity:0}100%{opacity:0}}
+</style>
+<rect x=".5" y=".5" width="899" height="437" rx="12" fill="#161b22" stroke="#3d444d"/>
+<path d="M1 44H899" stroke="#3d444d"/>
+<circle cx="26" cy="22" r="6" fill="#3d444d"/><circle cx="46" cy="22" r="6" fill="#3d444d"/><circle cx="66" cy="22" r="6" fill="#3d444d"/>
+<text x="450" y="28" text-anchor="middle" class="n d">arcux shell</text>
+<g class="m a1"><text x="32" y="84" textLength="59.4" class="p">arcux&gt;</text><text x="101.3" y="84" textLength="217.8" class="k">create table ledger cp</text></g>
+<g class="m a2" opacity="0"><rect x="101.3" y="65" width="229.8" height="26" fill="#161b22"/><rect x="101.3" y="69" width="9" height="19" fill="#e6edf3"/></g>
+<g class="m a3"><text x="32" y="111" textLength="19.8" class="k">OK</text><text x="71.6" y="111" textLength="188.1" class="d">table 1 in region 2</text></g>
+<g class="m a4"><text x="32" y="138" textLength="59.4" class="p">arcux&gt;</text><text x="101.3" y="138" textLength="207.9" class="k">create table likes ap</text></g>
+<g class="m a5" opacity="0"><rect x="101.3" y="119" width="219.9" height="26" fill="#161b22"/><rect x="101.3" y="123" width="9" height="19" fill="#e6edf3"/></g>
+<g class="m a6"><text x="32" y="165" textLength="19.8" class="k">OK</text><text x="71.6" y="165" textLength="188.1" class="d">table 2 in region 3</text></g>
+<g class="m a7"><text x="32" y="192" textLength="59.4" class="p">arcux&gt;</text><text x="101.3" y="192" textLength="198" class="k">put ledger acct1 500</text></g>
+<g class="m a8" opacity="0"><rect x="101.3" y="173" width="210" height="26" fill="#161b22"/><rect x="101.3" y="177" width="9" height="19" fill="#e6edf3"/></g>
+<text x="868" y="192" text-anchor="end" class="n m a9" style="fill:#9da7b3">waits for a majority</text>
+<g class="m a10"><text x="32" y="219" textLength="19.8" class="k">OK</text><text x="71.6" y="219" textLength="108.9" class="d">commit_ts 1</text></g>
+<g class="m a11"><text x="32" y="246" textLength="59.4" class="p">arcux&gt;</text><text x="101.3" y="246" textLength="158.4" class="k">get ledger acct1</text></g>
+<g class="m a12" opacity="0"><rect x="101.3" y="227" width="170.4" height="26" fill="#161b22"/><rect x="101.3" y="231" width="9" height="19" fill="#e6edf3"/></g>
+<g class="m a13"><text x="32" y="273" textLength="29.7" class="k">500</text></g>
+<g class="m a14"><text x="32" y="300" textLength="59.4" class="p">arcux&gt;</text><text x="101.3" y="300" textLength="188.1" class="k">put likes post1 tap</text></g>
+<g class="m a15" opacity="0"><rect x="101.3" y="281" width="200.1" height="26" fill="#161b22"/><rect x="101.3" y="285" width="9" height="19" fill="#e6edf3"/></g>
+<text x="868" y="300" text-anchor="end" class="n m a16" style="fill:#9da7b3">answers at once</text>
+<g class="m a17"><text x="32" y="327" textLength="19.8" class="k">OK</text><text x="71.6" y="327" textLength="277.2" class="d">commit_ts 471518294427566081</text></g>
+<g class="m a18"><text x="32" y="354" textLength="59.4" class="p">arcux&gt;</text><text x="101.3" y="354" textLength="99" class="k">scan likes</text></g>
+<g class="m a19" opacity="0"><rect x="101.3" y="335" width="111" height="26" fill="#161b22"/><rect x="101.3" y="339" width="9" height="19" fill="#e6edf3"/></g>
+<g class="m a20"><text x="51.8" y="381" textLength="108.9" class="k">post1 = tap</text></g>
+<g class="m a21"><text x="32" y="408" textLength="79.2" class="d">1 row(s)</text></g>
+</svg>

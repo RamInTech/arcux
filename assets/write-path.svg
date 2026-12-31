@@ -1,0 +1,144 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 520" width="900" height="520" role="img" aria-labelledby="t d">
+<title id="t">How a write travels on a CP table and on an AP table</title>
+<desc id="d">The same write on two kinds of table. On a CP table the leader copies the entry to the other nodes and answers the client only once two of three have it. On an AP table the node that receives the write answers at once, then copies it out; a node that was unreachable is caught up when it returns.</desc>
+<style>
+text{font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;fill:#e6edf3}
+.h{font-size:21px;font-weight:600} .s{font-size:16px;fill:#9da7b3}
+.l,.v,.c{text-anchor:middle} .l{font-size:15px;fill:#9da7b3} .c{font-size:18px}
+.v{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:16px} .w{fill:#9da7b3} .g{font-weight:600} .b{fill:#9da7b3}
+@media (prefers-reduced-motion:no-preference){
+.m{animation-duration:14s;animation-iteration-count:infinite;animation-timing-function:linear}
+.a1{animation-name:a1}
+.a2{animation-name:a2}
+.a3{animation-name:a3}
+.a4{animation-name:a4}
+.a5{animation-name:a5}
+.a6{animation-name:a6}
+.a7{animation-name:a7}
+.a8{animation-name:a8}
+.a9{animation-name:a9}
+.a10{animation-name:a10}
+.a11{animation-name:a11}
+.a12{animation-name:a12}
+.a13{animation-name:a13}
+.a14{animation-name:a14}
+.a15{animation-name:a15}
+.a16{animation-name:a16}
+.a17{animation-name:a17}
+.a18{animation-name:a18}
+.a19{animation-name:a19}
+.a20{animation-name:a20}
+.a21{animation-name:a21}
+.a22{animation-name:a22}
+.a23{animation-name:a23}
+.a24{animation-name:a24}
+.a25{animation-name:a25}
+.a26{animation-name:a26}
+.a27{animation-name:a27}
+.a28{animation-name:a28}
+.a29{animation-name:a29}
+.a30{animation-name:a30}
+.a31{animation-name:a31}
+.a32{animation-name:a32}
+.a33{animation-name:a33}
+.a34{animation-name:a34}
+}
+@keyframes a1{0%{opacity:1}4%{opacity:1}4.8%{opacity:0}100%{opacity:0}}
+@keyframes a2{0%{opacity:0}4.8%{opacity:0}5.6%{opacity:1}50%{opacity:1}50.8%{opacity:0}100%{opacity:0}}
+@keyframes a3{0%{opacity:0}50.8%{opacity:0}51.6%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a4{0%{opacity:0;transform:translate(0,0)}4%{opacity:0;transform:translate(0,0)}4.4%{opacity:1}11.6%{opacity:1}12%{opacity:0;transform:translate(0px,60px)}100%{opacity:0;transform:translate(0px,60px)}}
+@keyframes a5{0%{opacity:0}12%{opacity:0}12.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a6{0%{opacity:0;transform:translate(0,0)}17%{opacity:0;transform:translate(0,0)}17.4%{opacity:1}26.6%{opacity:1}27%{opacity:0;transform:translate(-106px,66px)}100%{opacity:0;transform:translate(-106px,66px)}}
+@keyframes a7{0%{opacity:0}27%{opacity:0}27.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a8{0%{opacity:0;transform:translate(0,0)}17%{opacity:0;transform:translate(0,0)}17.4%{opacity:1}36.6%{opacity:1}37%{opacity:0;transform:translate(106px,66px)}100%{opacity:0;transform:translate(106px,66px)}}
+@keyframes a9{0%{opacity:0}37%{opacity:0}37.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a10{0%{opacity:0;transform:translate(0,0)}29%{opacity:0;transform:translate(0,0)}29.4%{opacity:1}38.6%{opacity:1}39%{opacity:0;transform:translate(106px,-66px)}100%{opacity:0;transform:translate(106px,-66px)}}
+@keyframes a11{0%{opacity:0;transform:translate(0,0)}40%{opacity:0;transform:translate(0,0)}40.4%{opacity:1}51.6%{opacity:1}52%{opacity:0;transform:translate(-106px,-66px)}100%{opacity:0;transform:translate(-106px,-66px)}}
+@keyframes a12{0%{opacity:0;transform:translate(0,0)}42%{opacity:0;transform:translate(0,0)}42.4%{opacity:1}49.6%{opacity:1}50%{opacity:0;transform:translate(0px,-60px)}100%{opacity:0;transform:translate(0px,-60px)}}
+@keyframes a13{0%{opacity:1}15%{opacity:1}15.8%{opacity:0}100%{opacity:0}}
+@keyframes a14{0%{opacity:0}16%{opacity:0}16.8%{opacity:1}38%{opacity:1}38.8%{opacity:0}100%{opacity:0}}
+@keyframes a15{0%{opacity:0}39%{opacity:0}39.8%{opacity:1}50%{opacity:1}50.8%{opacity:0}100%{opacity:0}}
+@keyframes a16{0%{opacity:0}51%{opacity:0}51.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a17{0%{opacity:1}61%{opacity:1}61.8%{opacity:0}100%{opacity:0}}
+@keyframes a18{0%{opacity:0}62%{opacity:0}62.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a19{0%{opacity:1}4%{opacity:1}4.8%{opacity:0}100%{opacity:0}}
+@keyframes a20{0%{opacity:0}4.8%{opacity:0}5.6%{opacity:1}21%{opacity:1}21.8%{opacity:0}100%{opacity:0}}
+@keyframes a21{0%{opacity:0}21.8%{opacity:0}22.6%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a22{0%{opacity:0;transform:translate(0,0)}4%{opacity:0;transform:translate(0,0)}4.4%{opacity:1}11.6%{opacity:1}12%{opacity:0;transform:translate(0px,60px)}100%{opacity:0;transform:translate(0px,60px)}}
+@keyframes a23{0%{opacity:0}12%{opacity:0}12.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a24{0%{opacity:0;transform:translate(0,0)}13%{opacity:0;transform:translate(0,0)}13.4%{opacity:1}20.6%{opacity:1}21%{opacity:0;transform:translate(0px,-60px)}100%{opacity:0;transform:translate(0px,-60px)}}
+@keyframes a25{0%{opacity:0;transform:translate(0,0)}26%{opacity:0;transform:translate(0,0)}26.4%{opacity:1}35.6%{opacity:1}36%{opacity:0;transform:translate(-106px,66px)}100%{opacity:0;transform:translate(-106px,66px)}}
+@keyframes a26{0%{opacity:0}36%{opacity:0}36.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a27{0%{opacity:0;transform:translate(0,0)}26%{opacity:0;transform:translate(0,0)}26.4%{opacity:1}32.6%{opacity:1}33%{opacity:0;transform:translate(65.72px,40.92px)}100%{opacity:0;transform:translate(65.72px,40.92px)}}
+@keyframes a28{0%{opacity:0;transform:translate(0,0)}67%{opacity:0;transform:translate(0,0)}67.4%{opacity:1}76.6%{opacity:1}77%{opacity:0;transform:translate(106px,66px)}100%{opacity:0;transform:translate(106px,66px)}}
+@keyframes a29{0%{opacity:0}77%{opacity:0}77.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a30{0%{opacity:1}12%{opacity:1}12.8%{opacity:0}100%{opacity:0}}
+@keyframes a31{0%{opacity:0}13%{opacity:0}13.8%{opacity:1}24%{opacity:1}24.8%{opacity:0}100%{opacity:0}}
+@keyframes a32{0%{opacity:0}25%{opacity:0}25.8%{opacity:1}61%{opacity:1}61.8%{opacity:0}100%{opacity:0}}
+@keyframes a33{0%{opacity:0}62%{opacity:0}62.8%{opacity:1}77%{opacity:1}77.8%{opacity:0}100%{opacity:0}}
+@keyframes a34{0%{opacity:0}78%{opacity:0}78.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+</style>
+<rect width="900" height="520" rx="14" fill="#0d1117"/>
+<rect x="20" y="20" width="420" height="480" rx="12" fill="#161b22" stroke="#3d444d"/>
+<text x="44" y="60" class="h">CP table</text>
+<text x="44" y="84" class="s">Strongly consistent</text>
+<path d="M230 166L230 226" stroke="#3d444d" stroke-width="1.5"/>
+<path d="M230 284L124 350" stroke="#3d444d" stroke-width="1.5"/>
+<path d="M230 284L336 350" stroke="#3d444d" stroke-width="1.5"/>
+<rect x="135" y="108" width="190" height="58" rx="8" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<rect x="135" y="226" width="190" height="58" rx="8" fill="#0d1117" stroke="#58a6ff" stroke-width="1.5"/>
+<rect x="38" y="350" width="172" height="58" rx="8" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="230" y="131" class="l">client</text>
+<text x="230" y="249" class="l">node 1 (leader)</text>
+<text x="124" y="373" class="l">node 2</text>
+<rect x="250" y="350" width="172" height="58" rx="8" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="336" y="373" class="l">node 3</text>
+<text x="230" y="154" class="v m a1" opacity="0">put acct1 500</text>
+<text x="230" y="154" class="v w m a2" opacity="0">waiting…</text>
+<text x="230" y="154" class="v g m a3">OK</text>
+<circle cx="230" cy="166" r="7" fill="#58a6ff" opacity="0" class="m a4"/>
+<text x="230" y="272" class="v m a5">acct1 = 500</text>
+<circle cx="230" cy="284" r="7" fill="#58a6ff" opacity="0" class="m a6"/>
+<text x="124" y="396" class="v m a7">acct1 = 500</text>
+<circle cx="230" cy="284" r="7" fill="#58a6ff" opacity="0" class="m a8"/>
+<text x="336" y="396" class="v m a9">acct1 = 500</text>
+<circle cx="124" cy="350" r="7" fill="#161b22" stroke="#58a6ff" stroke-width="2" opacity="0" class="m a10"/>
+<circle cx="336" cy="350" r="7" fill="#161b22" stroke="#58a6ff" stroke-width="2" opacity="0" class="m a11"/>
+<circle cx="230" cy="226" r="7" fill="#161b22" stroke="#58a6ff" stroke-width="2" opacity="0" class="m a12"/>
+<text x="230" y="464" class="c m a13" opacity="0">1. The leader writes it to its log</text>
+<text x="230" y="464" class="c m a14" opacity="0">2. It copies the entry to the others</text>
+<text x="230" y="464" class="c m a15" opacity="0">3. Two of three have it: committed</text>
+<text x="230" y="464" class="c g m a16">Answered once a majority had it</text>
+<rect x="460" y="20" width="420" height="480" rx="12" fill="#161b22" stroke="#3d444d"/>
+<text x="484" y="60" class="h">AP table</text>
+<text x="484" y="84" class="s">Always available</text>
+<path d="M670 166L670 226" stroke="#3d444d" stroke-width="1.5"/>
+<path d="M670 284L564 350" stroke="#3d444d" stroke-width="1.5"/>
+<path d="M670 284L776 350" stroke="#3d444d" stroke-width="1.5"/>
+<rect x="575" y="108" width="190" height="58" rx="8" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<rect x="575" y="226" width="190" height="58" rx="8" fill="#0d1117" stroke="#5cc8b5" stroke-width="1.5"/>
+<rect x="478" y="350" width="172" height="58" rx="8" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="670" y="131" class="l">client</text>
+<text x="670" y="249" class="l">node 1 (any node)</text>
+<text x="564" y="373" class="l">node 2</text>
+<rect x="690" y="350" width="172" height="58" rx="8" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<rect x="690" y="350" width="172" height="58" rx="8" fill="#0d1117" stroke="#9da7b3" stroke-width="1.5" stroke-dasharray="5 4" opacity="0" class="m a17"/>
+<text x="776" y="373" class="l">node 3</text>
+<text x="776" y="396" class="v b m a17" opacity="0">unreachable</text>
+<text x="670" y="154" class="v m a19" opacity="0">put post1 tap</text>
+<text x="670" y="154" class="v w m a20" opacity="0">waiting…</text>
+<text x="670" y="154" class="v g m a21">OK</text>
+<circle cx="670" cy="166" r="7" fill="#5cc8b5" opacity="0" class="m a22"/>
+<text x="670" y="272" class="v m a23">post1 = tap</text>
+<circle cx="670" cy="226" r="7" fill="#161b22" stroke="#5cc8b5" stroke-width="2" opacity="0" class="m a24"/>
+<circle cx="670" cy="284" r="7" fill="#5cc8b5" opacity="0" class="m a25"/>
+<text x="564" y="396" class="v m a26">post1 = tap</text>
+<circle cx="670" cy="284" r="7" fill="#9da7b3" opacity="0" class="m a27"/>
+<circle cx="670" cy="284" r="7" fill="#5cc8b5" opacity="0" class="m a28"/>
+<text x="776" y="396" class="v m a29">post1 = tap</text>
+<text x="670" y="464" class="c m a30" opacity="0">1. Any node takes the write</text>
+<text x="670" y="464" class="c m a31" opacity="0">2. It answers straight away</text>
+<text x="670" y="464" class="c m a32" opacity="0">3. Copies go out; node 3 misses its copy</text>
+<text x="670" y="464" class="c m a33" opacity="0">4. Node 3 returns and is caught up</text>
+<text x="670" y="464" class="c g m a34">Answered at once, replicas match later</text>
+</svg>

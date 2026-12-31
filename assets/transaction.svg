@@ -1,0 +1,203 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 480" width="900" height="480" role="img" aria-labelledby="t d">
+<title id="t">How a transaction across two tables commits</title>
+<desc id="d">The client writes and locks the primary key, then the other key, then commits the primary, which decides the transaction, then commits the other key. If the client crashes after committing the primary, the next reader that meets the leftover lock asks the primary, learns that it committed, and commits the other key.</desc>
+<style>
+text{font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;fill:#e6edf3}
+.h{font-size:21px;font-weight:600} .s{font-size:16px;fill:#9da7b3}
+.l,.v,.c{text-anchor:middle} .l{font-size:15px;fill:#9da7b3} .c{font-size:18px}
+.v{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:16px} .w{fill:#9da7b3} .g{font-weight:600} .e{text-anchor:end}
+@media (prefers-reduced-motion:no-preference){
+.m{animation-duration:20s;animation-iteration-count:infinite;animation-timing-function:linear}
+.a1{animation-name:a1}
+.a2{animation-name:a2}
+.a3{animation-name:a3}
+.a4{animation-name:a4}
+.a5{animation-name:a5}
+.a6{animation-name:a6}
+.a7{animation-name:a7}
+.a8{animation-name:a8}
+.a9{animation-name:a9}
+.a10{animation-name:a10}
+.a11{animation-name:a11}
+.a12{animation-name:a12}
+.a13{animation-name:a13}
+.a14{animation-name:a14}
+.a15{animation-name:a15}
+.a16{animation-name:a16}
+.a17{animation-name:a17}
+.a18{animation-name:a18}
+.a19{animation-name:a19}
+.a20{animation-name:a20}
+.a21{animation-name:a21}
+.a22{animation-name:a22}
+.a23{animation-name:a23}
+.a24{animation-name:a24}
+.a25{animation-name:a25}
+.a26{animation-name:a26}
+.a27{animation-name:a27}
+.a28{animation-name:a28}
+.a29{animation-name:a29}
+.a30{animation-name:a30}
+.a31{animation-name:a31}
+.a32{animation-name:a32}
+.a33{animation-name:a33}
+.a34{animation-name:a34}
+.a35{animation-name:a35}
+.a36{animation-name:a36}
+.a37{animation-name:a37}
+.a38{animation-name:a38}
+.a39{animation-name:a39}
+.a40{animation-name:a40}
+.a41{animation-name:a41}
+.a42{animation-name:a42}
+.a43{animation-name:a43}
+.a44{animation-name:a44}
+.a45{animation-name:a45}
+.a46{animation-name:a46}
+.a47{animation-name:a47}
+.a48{animation-name:a48}
+.a49{animation-name:a49}
+.a50{animation-name:a50}
+.a51{animation-name:a51}
+.a52{animation-name:a52}
+.a53{animation-name:a53}
+.a54{animation-name:a54}
+.a55{animation-name:a55}
+.a56{animation-name:a56}
+}
+@keyframes a1{0%{opacity:0}4%{opacity:0}4.8%{opacity:1}56%{opacity:1}56.8%{opacity:0}100%{opacity:0}}
+@keyframes a2{0%{opacity:0}57%{opacity:0}57.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a3{0%{opacity:0}10%{opacity:0}10.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a4{0%{opacity:0}10%{opacity:0}10.8%{opacity:1}36.2%{opacity:1}37%{opacity:0}100%{opacity:0}}
+@keyframes a5{0%{opacity:0}37%{opacity:0}37.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a6{0%{opacity:0}23%{opacity:0}23.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a7{0%{opacity:0}23%{opacity:0}23.8%{opacity:1}49.2%{opacity:1}50%{opacity:0}100%{opacity:0}}
+@keyframes a8{0%{opacity:0}50%{opacity:0}50.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a9{0%{opacity:0;transform:translate(0,0)}4%{opacity:0;transform:translate(0,0)}4.4%{opacity:1}9.6%{opacity:1}10%{opacity:0;transform:translate(-106px,120px)}100%{opacity:0;transform:translate(-106px,120px)}}
+@keyframes a10{0%{opacity:0;transform:translate(0,0)}11%{opacity:0;transform:translate(0,0)}11.4%{opacity:1}15.6%{opacity:1}16%{opacity:0;transform:translate(106px,-120px)}100%{opacity:0;transform:translate(106px,-120px)}}
+@keyframes a11{0%{opacity:0;transform:translate(0,0)}17%{opacity:0;transform:translate(0,0)}17.4%{opacity:1}22.6%{opacity:1}23%{opacity:0;transform:translate(106px,120px)}100%{opacity:0;transform:translate(106px,120px)}}
+@keyframes a12{0%{opacity:0;transform:translate(0,0)}24%{opacity:0;transform:translate(0,0)}24.4%{opacity:1}28.6%{opacity:1}29%{opacity:0;transform:translate(-106px,-120px)}100%{opacity:0;transform:translate(-106px,-120px)}}
+@keyframes a13{0%{opacity:0;transform:translate(0,0)}31%{opacity:0;transform:translate(0,0)}31.4%{opacity:1}36.6%{opacity:1}37%{opacity:0;transform:translate(-106px,120px)}100%{opacity:0;transform:translate(-106px,120px)}}
+@keyframes a14{0%{opacity:0;transform:translate(0,0)}38%{opacity:0;transform:translate(0,0)}38.4%{opacity:1}42.6%{opacity:1}43%{opacity:0;transform:translate(106px,-120px)}100%{opacity:0;transform:translate(106px,-120px)}}
+@keyframes a15{0%{opacity:0;transform:translate(0,0)}44%{opacity:0;transform:translate(0,0)}44.4%{opacity:1}49.6%{opacity:1}50%{opacity:0;transform:translate(106px,120px)}100%{opacity:0;transform:translate(106px,120px)}}
+@keyframes a16{0%{opacity:0;transform:translate(0,0)}51%{opacity:0;transform:translate(0,0)}51.4%{opacity:1}55.6%{opacity:1}56%{opacity:0;transform:translate(-106px,-120px)}100%{opacity:0;transform:translate(-106px,-120px)}}
+@keyframes a17{0%{opacity:1}16%{opacity:1}16.8%{opacity:0}100%{opacity:0}}
+@keyframes a18{0%{opacity:0}17%{opacity:0}17.8%{opacity:1}29%{opacity:1}29.8%{opacity:0}100%{opacity:0}}
+@keyframes a19{0%{opacity:0}30%{opacity:0}30.8%{opacity:1}43%{opacity:1}43.8%{opacity:0}100%{opacity:0}}
+@keyframes a20{0%{opacity:0}44%{opacity:0}44.8%{opacity:1}56%{opacity:1}56.8%{opacity:0}100%{opacity:0}}
+@keyframes a21{0%{opacity:0}57%{opacity:0}57.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a22{0%{opacity:0}48%{opacity:0}48.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a23{0%{opacity:0}48%{opacity:0}48.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a24{0%{opacity:1}38%{opacity:1}38.8%{opacity:0}100%{opacity:0}}
+@keyframes a25{0%{opacity:0}38.5%{opacity:0}39.3%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a26{0%{opacity:0}4%{opacity:0}4.8%{opacity:1}37.5%{opacity:1}38.3%{opacity:0}100%{opacity:0}}
+@keyframes a27{0%{opacity:0}38.5%{opacity:0}39.3%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a28{0%{opacity:0}48%{opacity:0}48.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a29{0%{opacity:0}48%{opacity:0}48.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a30{0%{opacity:0}49%{opacity:0}49.8%{opacity:1}88%{opacity:1}88.8%{opacity:0}100%{opacity:0}}
+@keyframes a31{0%{opacity:0}89%{opacity:0}89.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a32{0%{opacity:0}10%{opacity:0}10.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a33{0%{opacity:0}10%{opacity:0}10.8%{opacity:1}36.2%{opacity:1}37%{opacity:0}100%{opacity:0}}
+@keyframes a34{0%{opacity:0}37%{opacity:0}37.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a35{0%{opacity:0}23%{opacity:0}23.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a36{0%{opacity:0}23%{opacity:0}23.8%{opacity:1}78.2%{opacity:1}79%{opacity:0}100%{opacity:0}}
+@keyframes a37{0%{opacity:0}79%{opacity:0}79.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+@keyframes a38{0%{opacity:0;transform:translate(0,0)}4%{opacity:0;transform:translate(0,0)}4.4%{opacity:1}9.6%{opacity:1}10%{opacity:0;transform:translate(0px,120px)}100%{opacity:0;transform:translate(0px,120px)}}
+@keyframes a39{0%{opacity:0;transform:translate(0,0)}11%{opacity:0;transform:translate(0,0)}11.4%{opacity:1}15.6%{opacity:1}16%{opacity:0;transform:translate(0px,-120px)}100%{opacity:0;transform:translate(0px,-120px)}}
+@keyframes a40{0%{opacity:0;transform:translate(0,0)}17%{opacity:0;transform:translate(0,0)}17.4%{opacity:1}22.6%{opacity:1}23%{opacity:0;transform:translate(212px,120px)}100%{opacity:0;transform:translate(212px,120px)}}
+@keyframes a41{0%{opacity:0;transform:translate(0,0)}24%{opacity:0;transform:translate(0,0)}24.4%{opacity:1}28.6%{opacity:1}29%{opacity:0;transform:translate(-212px,-120px)}100%{opacity:0;transform:translate(-212px,-120px)}}
+@keyframes a42{0%{opacity:0;transform:translate(0,0)}31%{opacity:0;transform:translate(0,0)}31.4%{opacity:1}36.6%{opacity:1}37%{opacity:0;transform:translate(0px,120px)}100%{opacity:0;transform:translate(0px,120px)}}
+@keyframes a43{0%{opacity:0;transform:translate(0,0)}51%{opacity:0;transform:translate(0,0)}51.4%{opacity:1}55.6%{opacity:1}56%{opacity:0;transform:translate(0px,120px)}100%{opacity:0;transform:translate(0px,120px)}}
+@keyframes a44{0%{opacity:0;transform:translate(0,0)}57%{opacity:0;transform:translate(0,0)}57.4%{opacity:1}60.6%{opacity:1}61%{opacity:0;transform:translate(0px,-120px)}100%{opacity:0;transform:translate(0px,-120px)}}
+@keyframes a45{0%{opacity:0;transform:translate(0,0)}62%{opacity:0;transform:translate(0,0)}62.4%{opacity:1}66.6%{opacity:1}67%{opacity:0;transform:translate(-212px,120px)}100%{opacity:0;transform:translate(-212px,120px)}}
+@keyframes a46{0%{opacity:0;transform:translate(0,0)}68%{opacity:0;transform:translate(0,0)}68.4%{opacity:1}71.6%{opacity:1}72%{opacity:0;transform:translate(212px,-120px)}100%{opacity:0;transform:translate(212px,-120px)}}
+@keyframes a47{0%{opacity:0;transform:translate(0,0)}73%{opacity:0;transform:translate(0,0)}73.4%{opacity:1}78.6%{opacity:1}79%{opacity:0;transform:translate(0px,120px)}100%{opacity:0;transform:translate(0px,120px)}}
+@keyframes a48{0%{opacity:0;transform:translate(0,0)}83%{opacity:0;transform:translate(0,0)}83.4%{opacity:1}87.6%{opacity:1}88%{opacity:0;transform:translate(0px,-120px)}100%{opacity:0;transform:translate(0px,-120px)}}
+@keyframes a49{0%{opacity:1}16%{opacity:1}16.8%{opacity:0}100%{opacity:0}}
+@keyframes a50{0%{opacity:0}17%{opacity:0}17.8%{opacity:1}29%{opacity:1}29.8%{opacity:0}100%{opacity:0}}
+@keyframes a51{0%{opacity:0}30%{opacity:0}30.8%{opacity:1}38%{opacity:1}38.8%{opacity:0}100%{opacity:0}}
+@keyframes a52{0%{opacity:0}39%{opacity:0}39.8%{opacity:1}49%{opacity:1}49.8%{opacity:0}100%{opacity:0}}
+@keyframes a53{0%{opacity:0}50%{opacity:0}50.8%{opacity:1}61%{opacity:1}61.8%{opacity:0}100%{opacity:0}}
+@keyframes a54{0%{opacity:0}62%{opacity:0}62.8%{opacity:1}72%{opacity:1}72.8%{opacity:0}100%{opacity:0}}
+@keyframes a55{0%{opacity:0}73%{opacity:0}73.8%{opacity:1}88%{opacity:1}88.8%{opacity:0}100%{opacity:0}}
+@keyframes a56{0%{opacity:0}89%{opacity:0}89.8%{opacity:1}98.5%{opacity:1}99.3%{opacity:0}100%{opacity:0}}
+</style>
+<rect width="900" height="480" rx="14" fill="#0d1117"/>
+<rect x="20" y="20" width="420" height="440" rx="12" fill="#161b22" stroke="#3d444d"/>
+<text x="44" y="60" class="h">When all goes well</text>
+<text x="44" y="84" class="s">One transaction, two CP tables</text>
+<path d="M230 170L124 290" stroke="#3d444d" stroke-width="1.5"/>
+<path d="M230 170L336 290" stroke="#3d444d" stroke-width="1.5"/>
+<rect x="135" y="108" width="190" height="62" rx="8" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="230" y="132" class="l">client</text>
+<text x="230" y="156" class="v w m a1" opacity="0">waiting…</text>
+<text x="230" y="156" class="v g m a2">OK</text>
+<rect x="38" y="290" width="172" height="86" rx="8" fill="#0d1117" stroke="#58a6ff" stroke-width="1.5"/>
+<text x="124" y="313" class="l">ledger (primary)</text>
+<text x="124" y="337" class="v m a3">acct1 = 500</text>
+<text x="124" y="361" class="v w m a4" opacity="0">locked</text>
+<text x="124" y="361" class="v g m a5">committed</text>
+<rect x="250" y="290" width="172" height="86" rx="8" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="336" y="313" class="l">orders</text>
+<text x="336" y="337" class="v m a6">order7 = paid</text>
+<text x="336" y="361" class="v w m a7" opacity="0">locked</text>
+<text x="336" y="361" class="v g m a8">committed</text>
+<circle cx="230" cy="170" r="7" fill="#58a6ff" opacity="0" class="m a9"/>
+<circle cx="124" cy="290" r="7" fill="#161b22" stroke="#58a6ff" stroke-width="2" opacity="0" class="m a10"/>
+<circle cx="230" cy="170" r="7" fill="#58a6ff" opacity="0" class="m a11"/>
+<circle cx="336" cy="290" r="7" fill="#161b22" stroke="#58a6ff" stroke-width="2" opacity="0" class="m a12"/>
+<circle cx="230" cy="170" r="7" fill="#58a6ff" opacity="0" class="m a13"/>
+<circle cx="124" cy="290" r="7" fill="#161b22" stroke="#58a6ff" stroke-width="2" opacity="0" class="m a14"/>
+<circle cx="230" cy="170" r="7" fill="#58a6ff" opacity="0" class="m a15"/>
+<circle cx="336" cy="290" r="7" fill="#161b22" stroke="#58a6ff" stroke-width="2" opacity="0" class="m a16"/>
+<text x="230" y="428" class="c m a17" opacity="0">1. Write and lock the primary key</text>
+<text x="230" y="428" class="c m a18" opacity="0">2. Write and lock the other key</text>
+<text x="230" y="428" class="c m a19" opacity="0">3. Commit the primary: this decides it</text>
+<text x="230" y="428" class="c m a20" opacity="0">4. Commit the other key</text>
+<text x="230" y="428" class="c g m a21">Both keys commit, or neither does</text>
+<rect x="460" y="20" width="420" height="440" rx="12" fill="#161b22" stroke="#3d444d"/>
+<text x="484" y="60" class="h">When the client crashes</text>
+<text x="484" y="84" class="s">The primary key holds the answer</text>
+<path d="M564 170L564 290" stroke="#3d444d" stroke-width="1.5"/>
+<path d="M564 170L776 290" stroke="#3d444d" stroke-width="1.5"/>
+<path d="M776 170L564 290" stroke="#3d444d" stroke-width="1.5" class="m a22"/>
+<path d="M776 170L776 290" stroke="#3d444d" stroke-width="1.5" class="m a23"/>
+<rect x="478" y="108" width="172" height="62" rx="8" fill="#0d1117" stroke="#3d444d" stroke-width="1.5" class="m a24" opacity="0"/>
+<rect x="478" y="108" width="172" height="62" rx="8" fill="#0d1117" stroke="#9da7b3" stroke-width="1.5" stroke-dasharray="5 4" class="m a25"/>
+<text x="564" y="132" class="l">client</text>
+<text x="564" y="156" class="v w m a26" opacity="0">waiting…</text>
+<text x="564" y="156" class="v w m a27">crashed</text>
+<rect x="690" y="108" width="172" height="62" rx="8" fill="#0d1117" stroke="#3d444d" stroke-width="1.5" class="m a28"/>
+<text x="776" y="132" class="l m a29">next reader</text>
+<text x="776" y="156" class="v m a30" opacity="0">get order7</text>
+<text x="776" y="156" class="v g m a31">paid</text>
+<rect x="478" y="290" width="172" height="86" rx="8" fill="#0d1117" stroke="#58a6ff" stroke-width="1.5"/>
+<text x="564" y="313" class="l">ledger (primary)</text>
+<text x="564" y="337" class="v m a32">acct1 = 500</text>
+<text x="564" y="361" class="v w m a33" opacity="0">locked</text>
+<text x="564" y="361" class="v g m a34">committed</text>
+<rect x="690" y="290" width="172" height="86" rx="8" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="776" y="313" class="l">orders</text>
+<text x="776" y="337" class="v m a35">order7 = paid</text>
+<text x="776" y="361" class="v w m a36" opacity="0">locked</text>
+<text x="776" y="361" class="v g m a37">committed</text>
+<circle cx="564" cy="170" r="7" fill="#58a6ff" opacity="0" class="m a38"/>
+<circle cx="564" cy="290" r="7" fill="#161b22" stroke="#58a6ff" stroke-width="2" opacity="0" class="m a39"/>
+<circle cx="564" cy="170" r="7" fill="#58a6ff" opacity="0" class="m a40"/>
+<circle cx="776" cy="290" r="7" fill="#161b22" stroke="#58a6ff" stroke-width="2" opacity="0" class="m a41"/>
+<circle cx="564" cy="170" r="7" fill="#58a6ff" opacity="0" class="m a42"/>
+<circle cx="776" cy="170" r="7" fill="#58a6ff" opacity="0" class="m a43"/>
+<circle cx="776" cy="290" r="7" fill="#161b22" stroke="#58a6ff" stroke-width="2" opacity="0" class="m a44"/>
+<circle cx="776" cy="170" r="7" fill="#58a6ff" opacity="0" class="m a45"/>
+<circle cx="564" cy="290" r="7" fill="#161b22" stroke="#58a6ff" stroke-width="2" opacity="0" class="m a46"/>
+<circle cx="776" cy="170" r="7" fill="#58a6ff" opacity="0" class="m a47"/>
+<circle cx="776" cy="290" r="7" fill="#161b22" stroke="#58a6ff" stroke-width="2" opacity="0" class="m a48"/>
+<text x="670" y="428" class="c m a49" opacity="0">1. Write and lock the primary key</text>
+<text x="670" y="428" class="c m a50" opacity="0">2. Write and lock the other key</text>
+<text x="670" y="428" class="c m a51" opacity="0">3. Commit the primary: this decides it</text>
+<text x="670" y="428" class="c m a52" opacity="0">4. The client crashes, one key still locked</text>
+<text x="670" y="428" class="c m a53" opacity="0">5. A reader runs into the lock</text>
+<text x="670" y="428" class="c m a54" opacity="0">6. It asks the primary: committed</text>
+<text x="670" y="428" class="c m a55" opacity="0">7. So it commits the other key too</text>
+<text x="670" y="428" class="c g m a56">The next reader finishes the job</text>
+</svg>
