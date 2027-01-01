@@ -2,6 +2,7 @@
 
 pub mod batch;
 pub mod clock;
+mod compaction;
 pub mod db;
 pub mod encoding;
 pub mod error;

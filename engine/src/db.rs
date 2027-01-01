@@ -1,13 +1,15 @@
 //! The engine core: WAL, memtables, SSTables and manifest as one durable store.
 //!
 //! One committer thread takes all writes. It appends a group to the WAL, applies it, fsyncs once,
-//! then acks every writer. A full memtable is frozen and flushed to an SSTable. Reads go newest to
-//! oldest, and a tombstone hides everything below it.
+//! then acks every writer. A full memtable is frozen and flushed to an SSTable, and a second thread
+//! merges those (see [`crate::compaction`]). Reads go newest to oldest, and a tombstone hides
+//! everything below it.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -15,6 +17,7 @@ use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
 use parking_lot::{Mutex, RwLock};
 
 use crate::batch::WriteBatch;
+use crate::compaction::{merge, pick, VersionCutoff};
 use crate::error::{Error, Result};
 use crate::fsutil::sync_dir;
 use crate::keys::{decode_write_value, encode_data_key, version_of_same_key, Cf, Lock, LockKind};
@@ -78,6 +81,7 @@ struct Core {
     sstables: RwLock<Arc<Vec<Arc<SstReader>>>>,
     wal: Mutex<WalWriter>,
     seq: AtomicU64,
+    /// Changed only while `sstables` is locked, so the two always agree.
     last_flushed_seq: AtomicU64,
     /// Set when an append or fsync fails. What reached the disk is then unknown, so every later
     /// request must fail.
@@ -91,6 +95,10 @@ struct Core {
     /// the commit. Writers hold it to apply a batch or swap levels. Readers hold it while they
     /// search the memtables and take the SSTable list.
     read_gate: RwLock<()>,
+    version_cutoff: OnceLock<Box<VersionCutoff>>,
+    /// Tells the compactor that there is a new SSTable, or that `stopping` was set.
+    wake_compactor: Sender<()>,
+    stopping: AtomicBool,
 }
 
 impl Core {
@@ -181,6 +189,7 @@ impl Core {
         }
         if frozen && self.flush_frozen().is_ok() {
             self.remove_flushed_segments();
+            let _ = self.wake_compactor.try_send(()); // full means it is about to look anyway
         }
         results
     }
@@ -221,7 +230,7 @@ impl Core {
         match self.current_lock(key)? {
             // A repeat whose first reply was lost.
             Some(lock) if lock.start_ts == start_ts => return Ok(()),
-            Some(_) => return Err(Error::conflict("key is already locked by another transaction")),
+            Some(_) => return Err(Error::KeyIsLocked("locked by another transaction".into())),
             None => {}
         }
         if key == spec.primary {
@@ -233,9 +242,10 @@ impl Core {
         Ok(())
     }
 
-    fn seek_cf(&self, cf: Cf, from: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    /// The first live entry in `[from, end)`; an empty `end` is unbounded.
+    fn seek_cf(&self, cf: Cf, from: &[u8], end: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let mut next = self.seek_entry(cf, from, None)?;
-        while let Some((mut key, value)) = next {
+        while let Some((mut key, value)) = next.filter(|(key, _)| end.is_empty() || key.as_slice() < end) {
             if let MemValue::Put(value) = value {
                 return Ok(Some((key, value)));
             }
@@ -349,9 +359,10 @@ impl Core {
             write_sst(&path, &frozen)?; // slow I/O, so outside the gate
             let reader = Arc::new(SstReader::open(&path, n)?);
             let _gate = self.read_gate.write();
-            Arc::make_mut(&mut *self.sstables.write()).push(reader);
+            let mut sstables = self.sstables.write();
+            Arc::make_mut(&mut *sstables).push(reader);
+            self.last_flushed_seq.fetch_max(frozen.max_seq(), Ordering::SeqCst);
         }
-        self.last_flushed_seq.fetch_max(frozen.max_seq(), Ordering::SeqCst);
         self.persist_manifest()?;
         let _gate = self.read_gate.write();
         let mut imm = self.immutable.lock();
@@ -363,12 +374,43 @@ impl Core {
 
     fn persist_manifest(&self) -> Result<()> {
         let _g = self.manifest_lock.lock();
-        let sstables: Vec<u64> = self.sstables.read().iter().map(|s| s.file_no()).collect();
-        let m = Manifest {
-            last_flushed_seq: self.last_flushed_seq.load(Ordering::SeqCst),
-            sstables,
+        // One lock for both: a flush in between would count as done with its file missing.
+        let m = {
+            let sstables = self.sstables.read();
+            Manifest {
+                last_flushed_seq: self.last_flushed_seq.load(Ordering::SeqCst),
+                sstables: sstables.iter().map(|s| s.file_no()).collect(),
+            }
         };
         m.store(&self.opts.data_dir)
+    }
+
+    /// Replace the SSTables at `run` with one merged file. Returns `false` if the engine is closing.
+    ///
+    /// The old files go only once the manifest no longer lists them. Readers may still have them
+    /// open, which is fine.
+    fn compact(&self, run: Range<usize>) -> Result<bool> {
+        let old = self.sstables.read()[run.clone()].to_vec();
+        let n = self.next_sst.fetch_add(1, Ordering::SeqCst);
+        let path = self.sst_path(n);
+        let cutoff = self.version_cutoff.get().map(|c| c.as_ref());
+        let merged = merge(&old, &path, run.start == 0, cutoff, &self.stopping);
+        if !matches!(merged, Ok(true)) {
+            let _ = std::fs::remove_file(&path);
+            return merged;
+        }
+        let reader = Arc::new(SstReader::open(&path, n)?);
+        {
+            // A flush only adds files at the end, so `run` still names the same ones.
+            let _gate = self.read_gate.write();
+            Arc::make_mut(&mut *self.sstables.write()).splice(run, [reader]);
+        }
+        sync_dir(&self.opts.data_dir);
+        self.persist_manifest()?;
+        for s in &old {
+            let _ = std::fs::remove_file(self.sst_path(s.file_no()));
+        }
+        Ok(true)
     }
 
     fn get_cf(&self, cf: Cf, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -495,11 +537,30 @@ fn run_committer(core: Arc<Core>, rx: Receiver<Request>) {
     }
 }
 
-/// Dropping it finishes queued writes and joins the committer thread.
+/// Stops for good on an error: a damaged file would fail every retry, and the engine works without
+/// compaction.
+fn run_compactor(core: Arc<Core>, wake: Receiver<()>) {
+    loop {
+        let sizes: Vec<u64> = core.sstables.read().iter().map(|s| s.size()).collect();
+        let done = match pick(&sizes) {
+            Some(run) => core.compact(run),
+            None => wake.recv().map(|()| true).map_err(|_| Error::corruption("wake channel closed")),
+        };
+        if let Err(e) = &done {
+            eprintln!("compaction stopped, SSTables will pile up until a restart: {e}");
+        }
+        if !matches!(done, Ok(true)) || core.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+    }
+}
+
+/// Dropping it finishes queued writes, abandons a running merge, and joins both threads.
 pub struct Engine {
     core: Arc<Core>,
     submit: Option<Sender<Request>>,
     committer: Option<JoinHandle<()>>,
+    compactor: Option<JoinHandle<()>>,
     sync: bool,
     /// Keeps the committer's owner alive for a [`without_sync`](Engine::without_sync) handle.
     _owner: Option<Arc<Engine>>,
@@ -558,6 +619,7 @@ impl Engine {
             }
         }
 
+        let (wake_compactor, woken) = bounded(1);
         let core = Arc::new(Core {
             opts,
             active: RwLock::new(active),
@@ -572,13 +634,20 @@ impl Engine {
             next_sst: AtomicU64::new(max_sst_no + 1),
             manifest_lock: Mutex::new(()),
             read_gate: RwLock::new(()),
+            version_cutoff: OnceLock::new(),
+            wake_compactor,
+            stopping: AtomicBool::new(false),
         });
         let (tx, rx) = unbounded();
         let committer = {
             let core = core.clone();
             thread::spawn(move || run_committer(core, rx))
         };
-        Ok(Engine { core, submit: Some(tx), committer: Some(committer), sync: true, _owner: None })
+        let compactor = core.opts.compaction.then(|| {
+            let core = core.clone();
+            thread::spawn(move || run_compactor(core, woken))
+        });
+        Ok(Engine { core, submit: Some(tx), committer: Some(committer), compactor, sync: true, _owner: None })
     }
 
     /// A handle whose writes are acked before they are durable. Only for a caller that can redo
@@ -588,9 +657,17 @@ impl Engine {
             core: engine.core.clone(),
             submit: engine.submit.clone(),
             committer: None,
+            compactor: None,
             sync: false,
             _owner: Some(engine.clone()),
         }
+    }
+
+    /// Let merges drop versions of a key that are older than its newest one at or before the cutoff.
+    /// Set at most once. Only for keys whose values and commits share one timestamp and whose
+    /// readers want just the newest version.
+    pub fn set_version_cutoff(&self, cutoff: impl Fn(&[u8]) -> Option<u64> + Send + Sync + 'static) {
+        let _ = self.core.version_cutoff.set(Box::new(cutoff));
     }
 
     /// Make every write acked so far durable.
@@ -675,8 +752,8 @@ impl Engine {
         self.core.get_cf(cf, key)
     }
 
-    pub fn seek_cf_raw(&self, cf: Cf, from: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-        self.core.seek_cf(cf, from)
+    pub fn seek_cf_raw(&self, cf: Cf, from: &[u8], end: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        self.core.seek_cf(cf, from, end)
     }
 
     /// See `Core::range_cf`: nothing may write to the range meanwhile.
@@ -696,6 +773,11 @@ impl Engine {
         self.core.last_flushed_seq.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(crate) fn compact(&self, run: Range<usize>) -> Result<bool> {
+        self.core.compact(run)
+    }
+
     pub fn sstable_count(&self) -> usize {
         self.core.sstables.read().len()
     }
@@ -706,6 +788,11 @@ impl Drop for Engine {
         // Closing the channel lets the committer drain the queue and exit.
         self.submit.take();
         if let Some(h) = self.committer.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.compactor.take() {
+            self.core.stopping.store(true, Ordering::SeqCst);
+            let _ = self.core.wake_compactor.try_send(());
             let _ = h.join();
         }
     }
@@ -768,7 +855,7 @@ mod tests {
     #[test]
     fn flush_persists_and_reads_back_from_sstables() {
         let dir = tempfile::tempdir().unwrap();
-        let eng = Engine::open(Options::new(dir.path()).with_memtable_threshold(256)).unwrap();
+        let eng = Engine::open(Options::new(dir.path()).with_memtable_threshold(256).with_compaction(false)).unwrap();
         for i in 0..200u64 {
             let mut b = WriteBatch::new();
             b.put(Cf::Default, format!("key{i:04}").into_bytes(), vec![b'x'; 32]);
@@ -816,8 +903,11 @@ mod tests {
         eng.write(b).unwrap();
     }
 
-    fn small_engine(dir: &Path) -> Engine {
-        let opts = Options::new(dir).with_memtable_threshold(1024).with_fsync_mode(FsyncMode::None);
+    fn small_engine(dir: &Path, compaction: bool) -> Engine {
+        let opts = Options::new(dir)
+            .with_memtable_threshold(1024)
+            .with_fsync_mode(FsyncMode::None)
+            .with_compaction(compaction);
         Engine::open(opts).unwrap()
     }
 
@@ -833,8 +923,8 @@ mod tests {
         std::fs::write(path, old).unwrap();
     }
 
-    /// Checked against a map, before and after a restart, with half of the files in the older
-    /// format.
+    /// Checked against a map, before and after a restart that merges the files, half of which are in
+    /// the older format.
     #[test]
     fn version_reads_match_a_model_across_sstables_and_file_formats() {
         let dir = tempfile::tempdir().unwrap();
@@ -858,7 +948,7 @@ mod tests {
             assert_eq!(eng.mvcc_get(b"absent", 1100).unwrap(), None);
         };
 
-        let eng = small_engine(dir.path());
+        let eng = small_engine(dir.path(), false);
         let mut state = 99u64;
         for ts in 1..1000u64 {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -882,7 +972,12 @@ mod tests {
                 strip_filter(&path);
             }
         }
-        check(&small_engine(dir.path()), &model);
+        let eng = small_engine(dir.path(), true);
+        check(&eng, &model);
+        while eng.sstable_count() > 1 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        check(&eng, &model);
     }
 
     #[test]
@@ -909,9 +1004,18 @@ mod tests {
     /// Taking the SSTable list before searching the memtables would miss what a flush moved.
     #[test]
     fn reads_never_miss_a_commit_while_memtables_flush() {
+        reads_never_miss_a_commit(false);
+    }
+
+    #[test]
+    fn reads_never_miss_a_commit_while_sstables_merge() {
+        reads_never_miss_a_commit(true);
+    }
+
+    fn reads_never_miss_a_commit(compaction: bool) {
         const COMMITS: u64 = 1000;
         let dir = tempfile::tempdir().unwrap();
-        let eng = small_engine(dir.path());
+        let eng = small_engine(dir.path(), compaction);
         let committed = AtomicU64::new(0);
         thread::scope(|s| {
             for r in 0..4u64 {
@@ -940,6 +1044,18 @@ mod tests {
                 committed.store(ts, Ordering::SeqCst);
             }
         });
-        assert!(eng.sstable_count() > 20);
+        assert_eq!(eng.sstable_count() > 20, !compaction);
+    }
+
+    #[test]
+    fn closing_abandons_a_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = small_engine(dir.path(), false);
+        (1..100).for_each(|ts| commit(&eng, b"k", ts, b"v"));
+        let files = eng.sstable_count();
+        eng.core.stopping.store(true, Ordering::SeqCst);
+        assert!(!eng.core.compact(0..files).unwrap());
+        assert_eq!(eng.sstable_count(), files);
+        assert_eq!(list_numbered(dir.path(), ".sst").unwrap().len(), files);
     }
 }

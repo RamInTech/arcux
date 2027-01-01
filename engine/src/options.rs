@@ -15,6 +15,8 @@ pub struct Options {
     pub data_dir: PathBuf,
     pub memtable_size_threshold: usize,
     pub fsync_mode: FsyncMode,
+    /// Merge SSTables in the background. Off only for tests and benchmarks that need many files.
+    pub compaction: bool,
 }
 
 impl Options {
@@ -23,6 +25,7 @@ impl Options {
             data_dir: data_dir.into(),
             memtable_size_threshold: 4 * 1024 * 1024,
             fsync_mode: FsyncMode::Fsync,
+            compaction: true,
         }
     }
 
@@ -33,6 +36,11 @@ impl Options {
 
     pub fn with_fsync_mode(mut self, mode: FsyncMode) -> Self {
         self.fsync_mode = mode;
+        self
+    }
+
+    pub fn with_compaction(mut self, on: bool) -> Self {
+        self.compaction = on;
         self
     }
 }

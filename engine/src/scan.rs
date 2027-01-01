@@ -11,6 +11,7 @@ pub struct MergeIter<'a> {
     engine: &'a Engine,
     cf: Cf,
     cursor: Option<Vec<u8>>,
+    end: Vec<u8>,
 }
 
 impl Iterator for MergeIter<'_> {
@@ -18,7 +19,7 @@ impl Iterator for MergeIter<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let from = self.cursor.take()?;
-        match self.engine.seek_cf_raw(self.cf, &from) {
+        match self.engine.seek_cf_raw(self.cf, &from, &self.end) {
             Ok(Some((key, value))) => {
                 let mut next = key.clone();
                 next.push(0);
@@ -35,8 +36,9 @@ impl Iterator for MergeIter<'_> {
 pub type VersionedKv = (Vec<u8>, u64, Vec<u8>, bool);
 
 impl Engine {
-    pub fn iter_cf(&self, cf: Cf, from: &[u8]) -> MergeIter<'_> {
-        MergeIter { engine: self, cf, cursor: Some(from.to_vec()) }
+    /// Every live entry in `[from, end)`; an empty `end` is unbounded.
+    pub fn iter_cf(&self, cf: Cf, from: &[u8], end: &[u8]) -> MergeIter<'_> {
+        MergeIter { engine: self, cf, cursor: Some(from.to_vec()), end: end.to_vec() }
     }
 
     /// The `(user_key, value)` pairs in `[start, end)` visible at `read_ts`, in key order. An empty
@@ -52,44 +54,68 @@ impl Engine {
         limit: usize,
         resolve: bool,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        // Check locks first: one added later commits after `read_ts`, so it cannot affect this
-        // scan.
+        let mut out = Vec::new();
         let mut from = start.to_vec();
-        let blocked = loop {
+        loop {
+            // With a limit, stop at the last key that could be needed: every finished lock left a
+            // tombstone, so checking the whole range for locks is slow.
+            let last = match limit.checked_sub(out.len() + 1) {
+                Some(more) => self.newest_versions(&from, end).nth(more).transpose()?,
+                None => None,
+            };
+            let part_end = match &last {
+                Some((key, ..)) => [key.as_slice(), &[0]].concat(), // just after `key`
+                None => end.to_vec(),
+            };
+
+            // Check locks before reading: one added later commits after `read_ts`, so it cannot
+            // affect this scan.
+            let blocked = self.first_unresolved_lock(&from, &part_end, read_ts, resolve)?;
+            for entry in self.newest_versions(&from, &part_end) {
+                let (user_key, _commit_ts, _start_ts) = entry?;
+                if blocked.as_ref().is_some_and(|b| user_key >= *b) {
+                    break;
+                }
+                if let Some(value) = self.read_committed(&user_key, read_ts)? {
+                    out.push((user_key, value));
+                    if out.len() == limit {
+                        return Ok(out);
+                    }
+                }
+            }
+            if let Some(key) = blocked {
+                return Err(Error::KeyIsLocked(format!("scan blocked at {key:?}")));
+            }
+            if last.is_none() {
+                return Ok(out);
+            }
+            from = part_end; // some keys had no value at `read_ts`, so more are needed
+        }
+    }
+
+    fn first_unresolved_lock(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        read_ts: u64,
+        resolve: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut from = start.to_vec();
+        loop {
             match self.first_lock(&from, end, read_ts)? {
                 Some((key, lock)) if resolve => match self.resolve_lock(&key, &lock, read_ts) {
                     Ok(()) => from = key,
-                    Err(Error::KeyIsLocked(_)) => break Some(key),
+                    Err(Error::KeyIsLocked(_)) => return Ok(Some(key)),
                     Err(e) => return Err(e),
                 },
-                lock => break lock.map(|(key, _)| key),
+                lock => return Ok(lock.map(|(key, _)| key)),
             }
-        };
-        let mut out = Vec::new();
-        for entry in self.newest_versions(start, end) {
-            let (user_key, _commit_ts, _start_ts) = entry?;
-            if blocked.as_ref().is_some_and(|b| user_key >= *b) {
-                break;
-            }
-            if let Some(value) = self.read_committed(&user_key, read_ts)? {
-                out.push((user_key, value));
-                if limit != 0 && out.len() >= limit {
-                    return Ok(out);
-                }
-            }
-        }
-        match blocked {
-            Some(key) => Err(Error::KeyIsLocked(format!("scan blocked at {key:?}"))),
-            None => Ok(out),
         }
     }
 
     pub fn first_lock(&self, start: &[u8], end: &[u8], read_ts: u64) -> Result<Option<(Vec<u8>, Lock)>> {
-        for entry in self.iter_cf(Cf::Lock, start) {
+        for entry in self.iter_cf(Cf::Lock, start, end) {
             let (key, value) = entry?;
-            if !end.is_empty() && key.as_slice() >= end {
-                break;
-            }
             let lock = Lock::decode(&value).ok_or_else(|| Error::corruption("lock decode"))?;
             if lock.start_ts <= read_ts {
                 return Ok(Some((key, lock)));
@@ -120,18 +146,15 @@ impl Engine {
         Ok(out)
     }
 
-    fn newest_versions<'a>(
-        &'a self,
+    /// `(key, commit_ts, start_ts)` of each key's newest commit in `[start, end)`.
+    fn newest_versions(
+        &self,
         start: &[u8],
-        end: &'a [u8],
-    ) -> impl Iterator<Item = Result<(Vec<u8>, u64, u64)>> + 'a {
-        let end = (!end.is_empty()).then(|| lower_bound(Cf::Write, end));
+        end: &[u8],
+    ) -> impl Iterator<Item = Result<(Vec<u8>, u64, u64)>> + '_ {
+        let end = if end.is_empty() { Vec::new() } else { lower_bound(Cf::Write, end) };
         let mut last: Option<Vec<u8>> = None;
-        self.iter_cf(Cf::Write, &lower_bound(Cf::Write, start))
-            .take_while(move |entry| match (entry, &end) {
-                (Ok((wkey, _)), Some(end)) => wkey < end,
-                _ => true,
-            })
+        self.iter_cf(Cf::Write, &lower_bound(Cf::Write, start), &end)
             .map(|entry| {
                 let (wkey, wval) = entry?;
                 let (key, commit_ts) =

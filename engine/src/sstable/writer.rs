@@ -26,6 +26,8 @@ pub const FOOTER_MAGIC_V1: u64 = 0x5353_5442_5f56_3031; // "SSTB_V01"
 pub const FOOTER_MAGIC: u64 = 0x5353_5442_5f56_3032; // "SSTB_V02"
 pub const FOOTER_LEN: usize = 8 + 4 + 8; // index_offset + index_len + magic
 const DEFAULT_BLOCK_SIZE: usize = 4 * 1024;
+/// Large, because on macOS every write call can wait for another thread's fsync.
+const WRITE_BUFFER: usize = 1024 * 1024;
 
 pub struct SstWriter {
     file: BufWriter<File>,
@@ -39,7 +41,7 @@ pub struct SstWriter {
 
 impl SstWriter {
     pub fn create(path: impl AsRef<Path>) -> Result<SstWriter> {
-        let file = BufWriter::new(File::create(path)?);
+        let file = BufWriter::with_capacity(WRITE_BUFFER, File::create(path)?);
         Ok(SstWriter {
             file,
             offset: 0,

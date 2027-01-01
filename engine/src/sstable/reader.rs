@@ -22,6 +22,7 @@ pub struct SstReader {
     /// `None` for a file written before filters existed.
     filter: Option<Filter>,
     file_no: u64,
+    size: u64,
 }
 
 impl SstReader {
@@ -83,7 +84,7 @@ impl SstReader {
             None
         };
 
-        Ok(SstReader { file, index, filter, file_no })
+        Ok(SstReader { file, index, filter, file_no, size: file_len })
     }
 
     /// `false` is certain.
@@ -93,6 +94,10 @@ impl SstReader {
 
     pub fn file_no(&self) -> u64 {
         self.file_no
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
     }
 
     fn read_block(&self, e: &IndexEntry) -> Result<Vec<u8>> {
@@ -147,21 +152,27 @@ impl SstReader {
         from.extend_from_slice(start);
 
         let mut out = Vec::new();
-        for entry in &self.index[self.candidate_block(&from).unwrap_or(0)..] {
-            let block = self.read_block(entry)?;
-            for (key, value) in block::entries(&block) {
-                if key < from.as_slice() {
-                    continue;
-                }
-                let cf_key = &key[1..];
-                if key[0] != cf as u8 || (!end.is_empty() && cf_key >= end) {
-                    return Ok(out);
-                }
-                let value = MemValue::decode(value).ok_or_else(|| Error::corruption("sstable value"))?;
-                out.push((cf_key.to_vec(), value));
+        for entry in self.entries_from(self.candidate_block(&from).unwrap_or(0)) {
+            let (mut key, value) = entry?;
+            if key < from {
+                continue;
             }
+            if key[0] != cf as u8 || (!end.is_empty() && &key[1..] >= end) {
+                break;
+            }
+            let value = MemValue::decode(&value).ok_or_else(|| Error::corruption("sstable value"))?;
+            out.push((key.split_off(1), value));
         }
         Ok(out)
+    }
+
+    /// Every entry from data block `first` on, one block in memory at a time. Keys start with the
+    /// CF id, and values are encoded [`MemValue`]s.
+    pub fn entries_from(&self, first: usize) -> impl Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + '_ {
+        self.index[first..].iter().flat_map(|e| match self.read_block(e) {
+            Ok(block) => block::entries(&block).map(|(k, v)| Ok((k.to_vec(), v.to_vec()))).collect(),
+            Err(e) => vec![Err(e)],
+        })
     }
 
     pub fn seek(&self, cf: Cf, from: &[u8]) -> Result<Option<(Vec<u8>, MemValue)>> {
